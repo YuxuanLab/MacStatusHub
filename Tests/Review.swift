@@ -195,10 +195,10 @@ import AppKit
             full.changed(on)
             precondition(page.exact == on)
         }
-        precondition(has("1.03 万"))
+        precondition(has("7.33 万") && has("输入 6.3 万   ＋   输出 1.03 万"))
         setMode(true)
         capture("usage-exact")
-        precondition(has(Format.count(activity.sum.output)))
+        precondition(has(Format.count(activity.sum.total)))
         precondition(has(Format.count(activity.sum.input) + " Token"))
         precondition(has(Format.count(activity.sum.input - activity.sum.cachedInput) + " Token"))
         setMode(false)
@@ -210,7 +210,7 @@ import AppKit
         activity.sources[0] = SourceLine(kind: .codex, note: "已完成", totals: demo)
         activity.sum = demo
         dashboard.refresh()
-        precondition(has("88.88 万") && has("1,234") && has("4.5 亿 Token") && has("675 万 Token"))
+        precondition(has("4.51 亿") && has("88.88 万") && has("1,234") && has("4.5 亿 Token") && has("675 万 Token"))
         precondition(has("98.50%") && has("1.50%") && has("暂无记录"))
         setMode(true)
         precondition(

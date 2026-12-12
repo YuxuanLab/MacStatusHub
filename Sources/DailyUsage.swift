@@ -89,7 +89,7 @@ enum UsageNumber {
         let output: NSTextField
     }
     private let rounding: NSTextField
-    private let output: NSTextField
+    private let total: NSTextField
     private let requests: NSTextField
     private let caption: NSTextField
     private let input: NSTextField
@@ -111,10 +111,10 @@ enum UsageNumber {
         header.text(56, 8, 150, 38, "今日用量", 18, .semibold, white)
         header.text(212, 8, 173, 38, "本机 · 00:00 至今", 13.5, .medium, DialInk.ice, .right)
         header.button(398, 8, 40, 38, "", "slider.horizontal.3", white, help: "显示偏好", preferences)
-        header.text(22, 56, 215, 23, "模型输出（Token）", 14, .medium, DialInk.teal).toolTip =
-            "Token 是模型处理内容的计量单位。模型输出可能包含推理和工具指令。"
+        header.text(22, 56, 215, 23, "总用量（Token）", 14, .medium, DialInk.teal).toolTip =
+            "总用量等于输入加输出。缓存复用已包含在输入中，推理已包含在输出中。"
         header.text(266, 56, 165, 23, "模型请求（次）", 14, .medium, DialInk.periwinkle)
-        output = header.text(21, 78, 229, 42, "—", 29, .semibold, white, .left, mono: true)
+        total = header.text(21, 78, 232, 42, "—", 29, .semibold, white, .left, mono: true)
         requests = header.text(265, 78, 166, 42, "—", 29, .semibold, white, .left, mono: true)
         caption = header.text(22, 126, 412, 26, "", 13.5, .regular, DialInk.ice)
         body.text(22, 8, 93, 34, "各应用明细", 16, .semibold, Palette.ink)
@@ -156,7 +156,7 @@ enum UsageNumber {
         reused = body.text(226, 335, 208, 27, "", 14, .medium, Palette.ink, .right, mono: true)
         remaining = body.text(226, 362, 208, 27, "", 14, .medium, Palette.ink, .right, mono: true)
         explanation = body.text(22, 397, 412, 23, "", 13.5, .regular, Palette.muted)
-        body.text(22, 420, 412, 23, "缓存已计入输入，无需相加。剩余额度请看总览。", 13.5, .regular, Palette.muted)
+        body.text(22, 420, 412, 23, "缓存已含在输入里。总量按原数相加后再取整。", 13.5, .regular, Palette.muted)
         super.init(frame, .clear)
         addSubview(header)
         addSubview(body)
@@ -195,7 +195,8 @@ enum UsageNumber {
             field.show(shown)
             field.toolTip = full == shown ? nil : full
         }
-        count(output, show ? totals.output : nil)
+        count(total, show ? totals.total : nil)
+        total.font = .monospacedDigitSystemFont(ofSize: exact && totals.total >= 10_000_000_000 ? 20 : 29, weight: .semibold)
         requests.show(show ? Format.count(totals.requests) : "—")
         caption.textColor = data.issue == nil ? DialInk.ice : DialInk.attention
         if !data.enabled {
@@ -207,7 +208,9 @@ enum UsageNumber {
         } else if totals == .zero {
             caption.show("今天还没有读到模型用量记录。")
         } else {
-            caption.show("一次提问可能触发多次请求，输出可能包含推理。")
+            let inText = UsageNumber.tokens(totals.input, exact: exact)
+            let outText = UsageNumber.tokens(totals.output, exact: exact)
+            caption.show("输入 \(inText)   ＋   输出 \(outText)")
         }
         for (row, labels) in zip(data.rows, rowLabels) {
             let available = show && !row.unavailable
