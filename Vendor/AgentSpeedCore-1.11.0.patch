@@ -1,0 +1,682 @@
+diff --git a/macos/Sources/AgentSpeedCore/Engine/AgentParents.swift b/macos/Sources/AgentSpeedCore/Engine/AgentParents.swift
+index 8e59fbe..bb74a2c 100644
+--- a/macos/Sources/AgentSpeedCore/Engine/AgentParents.swift
++++ b/macos/Sources/AgentSpeedCore/Engine/AgentParents.swift
+@@ -55,6 +55,8 @@ enum AgentParents {
+         for member in members {
+             let parent: String?
+             switch member.family {
++            case .deepseekWorker:
++                parent = nil
+             case .codex, .dsh:
+                 parent = member.thread?.parentId.flatMap { threads[member.family]?[$0]?.id }
+             case .claude, .qoderCli:
+diff --git a/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift b/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift
+index 6bee14d..92f3cb8 100644
+--- a/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift
++++ b/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift
+@@ -20,6 +20,9 @@ struct SpeedEngine: Sendable {
+ 
+     private(set) var agents: [String: EngineAgent] = [:]
+     private var responses: [String: ResponseRecord] = [:]
++    // Two users of the same end times (live window and agent list). Keep an
++    // incremental index for append-only logs, rebuild on a retraction or rollover.
++    private var latestEndIndex: [String: Int64]? = [:]
+     private var projects: [String: String] = [:]
+     private var ledger: DayLedger?
+     private var lastResponse: ResponseSummary?
+@@ -97,6 +100,12 @@ struct SpeedEngine: Sendable {
+                 ? pricing.cost(of: record, day: dayLabeler.label(forMs: record.endMs)) : nil
+         }
+         let old = responses.updateValue(record, forKey: record.key)
++        if let old, old.agentId != record.agentId || old.endMs > record.endMs {
++            latestEndIndex = nil
++        } else if latestEndIndex != nil {
++            let newest = max(latestEndIndex?[record.agentId] ?? record.endMs, record.endMs)
++            latestEndIndex?[record.agentId] = newest
++        }
+         projects[record.key] = project
+         ledger?.replace(old, with: record)
+         spendSink?.spend(record)
+@@ -134,6 +143,7 @@ struct SpeedEngine: Sendable {
+         rollOverIfNeeded(todayStartMs: todayStartMs)
+         prune(nowMs: nowMs, todayStartMs: todayStartMs)
+         repriceIfNeeded()
++        if latestEndIndex == nil { latestEndIndex = latestEndsByAgent() }
+ 
+         let timed = recentTimedResponses(nowMs: nowMs)
+         let measured = timed.filter(\.record.isFinal)
+@@ -354,6 +364,7 @@ struct SpeedEngine: Sendable {
+ 
+     private mutating func removeResponse(_ key: String) {
+         guard let old = responses.removeValue(forKey: key) else { return }
++        latestEndIndex = nil
+         projects[key] = nil
+         ledger?.replace(old, with: nil)
+     }
+@@ -417,6 +428,7 @@ struct SpeedEngine: Sendable {
+         let cutoff = min(todayStartMs, nowMs - Self.retentionMs)
+         guard responses.values.contains(where: { $0.endMs < cutoff }) else { return }
+         responses = responses.filter { $0.value.endMs >= cutoff }
++        latestEndIndex = nil
+         projects = projects.filter { responses[$0.key] != nil }
+         recountRemote()
+         reportLedger.prune(before: cutoff)
+@@ -425,6 +437,7 @@ struct SpeedEngine: Sendable {
+ 
+     /// Latest end of any stored response (valid or not) per agent.
+     private func latestEndsByAgent() -> [String: Int64] {
++        if let latestEndIndex { return latestEndIndex }
+         var ends: [String: Int64] = [:]
+         for record in responses.values {
+             ends[record.agentId] = max(ends[record.agentId] ?? record.endMs, record.endMs)
+diff --git a/macos/Sources/AgentSpeedCore/History/HistoryAnalyzer.swift b/macos/Sources/AgentSpeedCore/History/HistoryAnalyzer.swift
+index f8dce9e..a7e5f59 100644
+--- a/macos/Sources/AgentSpeedCore/History/HistoryAnalyzer.swift
++++ b/macos/Sources/AgentSpeedCore/History/HistoryAnalyzer.swift
+@@ -14,7 +14,8 @@ final class HistoryAnalyzer {
+     /// 10: the effort and speed of omp, OpenClaw, Kimi, ZCode, Antigravity and Droid responses.
+     /// 11: Grok Build reasoning counted apart from its output (METRICS 4.12).
+     /// 12: the measured attempts of WorkBuddy calls (METRICS 4.9), which change their duration and `firstMs`.
+-    static let analysisVersion: Int64 = 12
++    /// 13: the model recorded on a Codex receipt, even when the turn context follows it.
++    static let analysisVersion: Int64 = 13
+     /// The current price table (`PriceTable.identity`) of the last complete run; when it changes, files with unpriced
+     /// responses are analysed again (METRICS 9.7).
+     static let priceVersionKey = "priceTableVersion"
+diff --git a/macos/Sources/AgentSpeedCore/IO/TranscriptDiscovery.swift b/macos/Sources/AgentSpeedCore/IO/TranscriptDiscovery.swift
+index 96113cb..6b9ec38 100644
+--- a/macos/Sources/AgentSpeedCore/IO/TranscriptDiscovery.swift
++++ b/macos/Sources/AgentSpeedCore/IO/TranscriptDiscovery.swift
+@@ -14,6 +14,7 @@ enum TranscriptNames: Sendable {
+     case codexSession
+     /// `session.v<N>.jsonl` or `session.v<N>.jsonl.zstd` (DeepSeek Harness).
+     case dshSession
++    case workerLedger
+     /// `*.jsonl` or legacy `*.json`, only at `<project>/chats/<file>` and `<project>/chats/<dir>/<file>` (Gemini CLI).
+     case geminiSession
+     /// `*.jsonl` at least one folder below the root; names starting with `.` are skipped, files and folders (omp).
+@@ -40,6 +41,7 @@ enum TranscriptNames: Sendable {
+     func matches(_ name: String) -> Bool {
+         switch self {
+         case .kimiSession: return name == "wire.jsonl"
++        case .workerLedger: return name == DeepSeekWorkerLine.fileName
+         case .grokBuildSession: return name == "updates.jsonl"
+         case .jsonl:
+             return name.hasSuffix(".jsonl")
+@@ -71,7 +73,7 @@ enum TranscriptNames: Sendable {
+         switch self {
+         case .geminiSession: depth == 2 || depth == 3
+         case .ompSession: depth >= 1
+-        case .antigravityDatabase: depth == 0
++        case .antigravityDatabase, .workerLedger: depth == 0
+         case .orcaSlotDatabase: depth == 2
+         case .workbuddySession: depth == 1 || depth == 3
+         case .kimiSession: depth == 4
+@@ -93,7 +95,7 @@ enum TranscriptNames: Sendable {
+             }
+         case .ompSession, .piSession:
+             return !name.hasPrefix(".")
+-        case .antigravityDatabase:
++        case .antigravityDatabase, .workerLedger:
+             return false
+         case .orcaSlotDatabase:
+             return depth == 0 ? !name.hasSuffix("-backup") : depth == 1 && name == "conversations"
+@@ -124,7 +126,7 @@ enum TranscriptNames: Sendable {
+         case .ompSession:
+             return components.count >= 2 && components.count <= TranscriptDiscovery.maxDepth + 1
+                 && !components.contains { $0.hasPrefix(".") }
+-        case .antigravityDatabase:
++        case .antigravityDatabase, .workerLedger:
+             return components.count == 1
+         case .orcaSlotDatabase:
+             return components.count == 3 && components[1] == "conversations" && !components[0].hasSuffix("-backup")
+diff --git a/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift b/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift
+index 9a42194..16dcb35 100644
+--- a/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift
++++ b/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift
+@@ -6,7 +6,7 @@ extension TranscriptFamily {
+         switch self {
+         case .codex: .codex
+         case .claude: .claude
+-        case .dsh: .dsh
++        case .dsh, .deepseekWorker: .dsh
+         case .gemini: .gemini
+         case .omp: .omp
+         case .antigravity: .antigravity
+@@ -48,7 +48,7 @@ extension MonitorConfiguration {
+         case .kimi, .grokBuild: return TranscriptLocations.sessionsFolder(url)
+         case .droid: return DroidPaths.sessionsFolder(url)
+         case .qoderCli: return QoderPaths.cliProjectsFolder(url)
+-        case .codex, .claude, .dsh, .gemini, .omp, .pi: return url
++        case .codex, .claude, .dsh, .deepseekWorker, .gemini, .omp, .pi: return url
+         }
+     }
+ 
+@@ -72,7 +72,13 @@ extension MonitorConfiguration {
+ 
+     /// The roots one entry of a family's list names.
+     func roots(of location: DataLocation, family: TranscriptFamily) -> [URL] {
+-        switch location {
++        if family == .deepseekWorker {
++            guard location == .automatic else { return [] }
++            if let override = automaticRoots[family] { return override }
++            // An explicitly supplied DSH root also isolates the worker ledger from the user's home.
++            return automaticRoots[.dsh] == nil ? TranscriptLocations.defaultRoots(for: family) : []
++        }
++        return switch location {
+         case .automatic: automaticRoots(of: family)
+         case .path(let path): [Self.userRoot(path, family: family)]
+         }
+diff --git a/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift b/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift
+index b4fc411..9db8407 100644
+--- a/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift
++++ b/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift
+@@ -7,9 +7,8 @@ import os
+ /// `@unchecked Sendable`: every mutable property is only touched on `queue`; the cancellation flag and the requested
+ /// source sets are locked.
+ final class MonitorCore: RemoteFeedSink, @unchecked Sendable {
+-    static let publishInterval: DispatchTimeInterval = .milliseconds(500)
+     static let pollInterval: DispatchTimeInterval = .seconds(1)
+-    static let rediscoveryInterval: DispatchTimeInterval = .seconds(10)
++    static let rediscoveryInterval: DispatchTimeInterval = .seconds(30)
+     static let changeDebounce: DispatchTimeInterval = .milliseconds(80)
+     static let watcherLatency: TimeInterval = 0.1
+ 
+@@ -172,7 +171,6 @@ final class MonitorCore: RemoteFeedSink, @unchecked Sendable {
+         isLive = true
+         updateWatcher()
+         timers = [
+-            makeTimer(every: Self.publishInterval, leeway: .milliseconds(50)) { [weak self] in self?.publish() },
+             makeTimer(every: Self.pollInterval, leeway: .milliseconds(100)) { [weak self] in self?.poll() },
+             makeTimer(every: rediscoveryEvery, leeway: .seconds(1)) { [weak self] in self?.rediscover() },
+         ]
+@@ -253,10 +251,10 @@ final class MonitorCore: RemoteFeedSink, @unchecked Sendable {
+     private func poll() {
+         guard let session, isLive else { return }
+         let began = Clock.monotonicMs()
+-        if session.pollRecentFiles(nowMs: Clock.milliseconds(Date())) {
+-            observe(began)
+-            publish()
+-        }
++        // Combine the two one-second timers. A fallback file read should not
++        // calculate two snapshots of the same second. Watcher events remain prompt.
++        if session.pollRecentFiles(nowMs: Clock.milliseconds(Date())) { observe(began) }
++        publish()
+     }
+ 
+     private func rediscover() {
+diff --git a/macos/Sources/AgentSpeedCore/Monitor/SnapshotBuilder.swift b/macos/Sources/AgentSpeedCore/Monitor/SnapshotBuilder.swift
+index 0da4529..192559e 100644
+--- a/macos/Sources/AgentSpeedCore/Monitor/SnapshotBuilder.swift
++++ b/macos/Sources/AgentSpeedCore/Monitor/SnapshotBuilder.swift
+@@ -32,6 +32,9 @@ struct SnapshotContext: Sendable {
+         var sources: [SourceKind: SourceInfo] = [:]
+         for kind in SourceKind.allCases {
+             let enabled = session.enabledSources.contains(kind)
++            // This status item never shows disabled sources. Resolving unused locations
++            // here otherwise enumerates profile directories on every snapshot.
++            guard enabled else { continue }
+             if let family = TranscriptFamily(kind) {
+                 let root = session.root(for: family)
+                 sources[kind] = SourceInfo(enabled: enabled, rootPath: root.path, available: root.detected, sessionCount: counts[kind] ?? 0)
+diff --git a/macos/Sources/AgentSpeedCore/Monitor/TranscriptLocations.swift b/macos/Sources/AgentSpeedCore/Monitor/TranscriptLocations.swift
+index 93976ec..0e9baa3 100644
+--- a/macos/Sources/AgentSpeedCore/Monitor/TranscriptLocations.swift
++++ b/macos/Sources/AgentSpeedCore/Monitor/TranscriptLocations.swift
+@@ -16,6 +16,11 @@ enum TranscriptLocations {
+         return home.appendingPathComponent(".claude/projects", isDirectory: true)
+     }
+ 
++    private static var codexRoots: [URL] {
++        let receipts = home.appendingPathComponent("Library/Application Support/MacStatusHub/WorkerMetrics/Codex", isDirectory: true)
++        return isDirectory(receipts.path) ? [defaultCodexRoot, receipts] : [defaultCodexRoot]
++    }
++
+     static var defaultDshRoot: URL {
+         if let home = environment("DSH_HOME") {
+             return URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("sessions", isDirectory: true)
+@@ -273,9 +278,10 @@ enum TranscriptLocations {
+     /// folder.
+     static func defaultRoots(for family: TranscriptFamily) -> [URL] {
+         switch family {
+-        case .codex: [defaultCodexRoot]
++        case .codex: codexRoots
+         case .claude: [defaultClaudeRoot]
+         case .dsh: [defaultDshRoot]
++        case .deepseekWorker: [home.appendingPathComponent(".gemini/config", isDirectory: true)]
+         case .gemini: defaultGeminiRoots
+         case .omp: defaultOmpRoots
+         case .antigravity: defaultAntigravityStores.map(antigravityRoot)
+diff --git a/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift b/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
+index 4f16e7a..f735a9a 100644
+--- a/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
++++ b/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
+@@ -193,7 +193,12 @@ final class TranscriptSession {
+     }
+ 
+     var watchedPaths: [String] {
+-        var paths = roots.filter { $0.enabled && $0.available }.map(\.canonicalPath)
++        var paths = roots.filter { $0.enabled && $0.available }.compactMap { root -> String? in
++            if root.family == .deepseekWorker {
++                return root.detected ? root.canonicalPath + "/" + DeepSeekWorkerLine.fileName : nil
++            }
++            return root.canonicalPath
++        }
+         for directory in opencode?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
+         for directory in zcode?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
+         for directory in openclaw?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
+@@ -252,7 +257,12 @@ final class TranscriptSession {
+         var resolvedRoots: Set<String> = []
+         for index in roots.indices {
+             var available = roots[index].readable && TranscriptDiscovery.isAvailable(root: roots[index].path)
+-            let detected = available || roots[index].detectionPath.map(TranscriptDiscovery.isAvailable(root:)) == true
++            let detected: Bool
++            if roots[index].family == .deepseekWorker {
++                detected = available && FileStat.lstat(roots[index].path + "/" + DeepSeekWorkerLine.fileName)?.isRegularFile == true
++            } else {
++                detected = available || roots[index].detectionPath.map(TranscriptDiscovery.isAvailable(root:)) == true
++            }
+             if available, let resolved = realpath(roots[index].path, nil) {
+                 roots[index].canonicalPath = String(cString: resolved)
+                 free(resolved)
+@@ -283,7 +293,9 @@ final class TranscriptSession {
+ 
+     /// The family's first detected root, else its first root (Gemini CLI, omp, Antigravity and Pi can have several).
+     func root(for family: TranscriptFamily) -> Root {
+-        roots.first { $0.family == family && $0.detected } ?? roots.first { $0.family == family }!
++        if let detected = roots.first(where: { $0.family == family && $0.detected }) { return detected }
++        if family == .dsh, let ledger = roots.first(where: { $0.family == .deepseekWorker && $0.detected }) { return ledger }
++        return roots.first { $0.family == family }!
+     }
+ 
+     // MARK: - Seeding
+@@ -712,8 +724,8 @@ final class TranscriptSession {
+             }
+         }
+         let result: FileTailer.ReadResult
+-        if file.family == .droid {
+-            // Byte offsets weigh each call's share of the sidecar's growth (METRICS 4.16).
++        if file.family == .droid || file.family == .deepseekWorker {
++            // Droid allocates bytes by offset. Worker receipts use it to distinguish same-second calls.
+             result = file.reader.read(onReset: { file.resetParser() }, onLineAt: consume)
+         } else {
+             result = file.reader.read(onReset: { file.resetParser() }, onMalformed: { file.parser.noteMalformedLine() }) { bytes in
+diff --git a/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift b/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
+index dea3b10..f53cf41 100644
+--- a/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
++++ b/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
+@@ -55,7 +55,7 @@ enum CodexLineKind: Equatable, Sendable {
+     case input
+     case output
+     case agentMessage(recipient: String?)
+-    indirect case modernUsage(responseId: String?, threadId: String?, usage: CodexRawUsage)
++    indirect case modernUsage(responseId: String?, threadId: String?, model: String?, usage: CodexRawUsage)
+     /// `event_msg` / `token_count`; `info` is nil when it is null or missing.
+     indirect case legacyUsage(threadId: String?, info: CodexLegacyInfo?)
+     case turnEnded
+@@ -204,8 +204,9 @@ enum CodexLineExtractor {
+         case 1:
+             return .turnContext(model: payload?.model, cwd: payload?.cwd)
+         case 2:
+-            guard let payload else { return .modernUsage(responseId: nil, threadId: nil, usage: .zero) }
+-            return .modernUsage(responseId: payload.responseId, threadId: payload.threadId, usage: payload.usage ?? .zero)
++            guard let payload else { return .modernUsage(responseId: nil, threadId: nil, model: nil, usage: .zero) }
++            return .modernUsage(responseId: payload.responseId, threadId: payload.threadId,
++                                model: payload.model, usage: payload.usage ?? .zero)
+         case 3:
+             guard let payload, let type = payload.type else { return .other }
+             switch type {
+diff --git a/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift b/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
+index 5fc3e56..fb0027d 100644
+--- a/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
++++ b/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
+@@ -136,11 +136,13 @@ struct CodexParser: Sendable {
+             streaming = true
+             state.setPhase(.generating, at: timestamp, inFlightStartMs: pendingStartMs ?? timestamp)
+ 
+-        case .modernUsage(let responseId, let threadId, let usage):
++        case .modernUsage(let responseId, let threadId, let model, let usage):
+             sawModernUsage = true
+             let key = responseId ?? "codex:\(threadId ?? state.thread?.id ?? agentId):\(timestamp)"
+             guard deduper.claim(key, for: fileID) == .new else { return }
+-            complete(key: key, usage: usage.normalized, modes: state.modes.merging(requestModes), at: timestamp, emit: emit)
++            // The compaction receipt can precede the new turn_context. Its model applies only to this request.
++            complete(key: key, usage: usage.normalized, modes: state.modes.merging(requestModes),
++                     responseModel: model, at: timestamp, emit: emit)
+ 
+         case .legacyUsage(let threadId, let info):
+             if sawModernUsage {
+@@ -196,13 +198,14 @@ struct CodexParser: Sendable {
+     }
+ 
+     /// `modes`: a snapshot of the context, plus the response's own request facts.
+-    private mutating func complete(key: String, usage: TokenUsage, modes: ExecutionModes, at timestamp: Int64,
++    private mutating func complete(key: String, usage: TokenUsage, modes: ExecutionModes,
++                                   responseModel: String? = nil, at timestamp: Int64,
+                                    emit: (ResponseUpsert) -> Void) {
+         let record = ResponseRecord(
+             key: key,
+             source: .codex,
+             agentId: agentId,
+-            model: state.model,
++            model: responseModel ?? state.model,
+             startMs: pendingStartMs,
+             endMs: timestamp,
+             usage: usage,
+diff --git a/macos/Sources/AgentSpeedCore/Parsing/DeepSeekWorkerLine.swift b/macos/Sources/AgentSpeedCore/Parsing/DeepSeekWorkerLine.swift
+new file mode 100644
+index 0000000..eb3754f
+--- /dev/null
++++ b/macos/Sources/AgentSpeedCore/Parsing/DeepSeekWorkerLine.swift
+@@ -0,0 +1,42 @@
++import Foundation
++
++/// The API worker appends one receipt after each completed call. Older rows contain
++/// a local completion time and counts, with no measured interval.
++enum DeepSeekWorkerLine {
++    static let fileName = "worker-usage.jsonl"
++
++    private struct Receipt: Decodable {
++        var ts: String
++        var provider: String
++        var model: String
++        var input_tokens: Int64?
++        var output_tokens: Int64?
++        var end_ms: Int64?
++        var duration_ms: Int64?
++    }
++
++    static func extract(_ bytes: UnsafeRawBufferPointer, offset: Int64) -> LineExtraction<DshLine> {
++        guard let row = try? JSONDecoder().decode(Receipt.self, from: Data(bytes)),
++              row.provider == "deepseek", !row.model.isEmpty,
++              let input = row.input_tokens, input >= 0,
++              let output = row.output_tokens, output >= 0,
++              let end = row.end_ms ?? completionTime(row.ts), end > 0 else { return .blank }
++
++        let id = "deepseek-api:\(row.ts):\(offset):\(input):\(output)"
++        let usage = TokenUsage(input: TokenCount.clamp(input), output: TokenCount.clamp(output))
++        let message = DshAssistantMessage(id: id, model: row.model, provider: row.provider, usage: usage)
++        var records: [DshRecord] = []
++        if let duration = row.duration_ms, duration > 0, duration < end {
++            records.append(.event(timeMs: end - duration, kind: .stepStart))
++        }
++        records.append(.event(timeMs: end, kind: .assistantMessage(message)))
++        return .line(DshLine(records: records))
++    }
++
++    private static func completionTime(_ stamp: String) -> Int64? {
++        if let absolute = Timestamp.parse(stamp) { return absolute }
++        guard stamp.utf8.count == 19 else { return nil }
++        let local = stamp.replacingOccurrences(of: "T", with: " ") + ",000"
++        return Array(local.utf8).withUnsafeBufferPointer { WallClock($0)?.unixMs(in: .current) }
++    }
++}
+diff --git a/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift b/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift
+index 390f121..6a70830 100644
+--- a/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift
++++ b/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift
+@@ -7,6 +7,8 @@ enum TranscriptFamily: String, CaseIterable, Sendable {
+     case claude
+     /// DeepSeek Harness (dsh).
+     case dsh
++    /// Completed DeepSeek API calls recorded by the local command-line dispatcher.
++    case deepseekWorker
+     /// Gemini CLI.
+     case gemini
+     /// omp (oh-my-pi).
+@@ -58,7 +60,7 @@ enum TranscriptFamily: String, CaseIterable, Sendable {
+         switch self {
+         case .codex: [.codex]
+         case .claude: [.claudeCode, .claudeDesktop]
+-        case .dsh: [.deepseek]
++        case .dsh, .deepseekWorker: [.deepseek]
+         case .gemini: [.gemini]
+         case .omp: [.omp]
+         case .antigravity: [.antigravity]
+@@ -81,6 +83,7 @@ enum TranscriptFamily: String, CaseIterable, Sendable {
+         case .codex: .codexSession
+         case .claude, .qoderCli: .jsonl
+         case .dsh: .dshSession
++        case .deepseekWorker: .workerLedger
+         case .gemini: .geminiSession
+         case .omp: .ompSession
+         case .antigravity: .antigravityDatabase
+@@ -197,7 +200,7 @@ struct TranscriptParser: Sendable {
+         case .codex: codex = CodexParser(agentId: agentId, fileID: fileID)
+         case .claude: claude = ClaudeParser(agentId: agentId, fileID: fileID)
+         case .qoderCli: claude = ClaudeParser(agentId: agentId, fileID: fileID, variant: .qoderCli)
+-        case .dsh: dsh = DshParser(agentId: agentId, fileID: fileID)
++        case .dsh, .deepseekWorker: dsh = DshParser(agentId: agentId, fileID: fileID)
+         case .gemini: gemini = GeminiParser(agentId: agentId, fileID: fileID)
+         case .omp: omp = OmpParser(agentId: agentId, fileID: fileID, root: root)
+         case .antigravity: antigravity = AntigravityParser(agentId: agentId, fileID: fileID)
+@@ -226,6 +229,7 @@ struct TranscriptParser: Sendable {
+         case .codex: .codex(CodexLineExtractor.extract(bytes))
+         case .claude, .qoderCli: .claude(ClaudeLineExtractor.extract(bytes))
+         case .dsh: .dsh(DshLineExtractor.extract(bytes))
++        case .deepseekWorker: .dsh(DeepSeekWorkerLine.extract(bytes, offset: offset))
+         case .gemini:
+             .gemini(gemini?.isDocument == true ? GeminiLineExtractor.extractDocument(bytes) : GeminiLineExtractor.extract(bytes))
+         case .omp: .omp(OmpLineExtractor.extract(bytes))
+@@ -453,6 +457,12 @@ enum TranscriptDecoder {
+             return extract(ClaudeLineExtractor.extract, reader: &reader, family: family, tools: readsTools, wrap: DecodedLines.claude)
+         case .dsh:
+             return extract(DshLineExtractor.extract, reader: &reader, family: family, tools: false, wrap: DecodedLines.dsh)
++        case .deepseekWorker:
++            var lines: [LineExtraction<DshLine>] = []
++            let read = reader.read(onLineAt: { bytes, offset in
++                lines.append(DeepSeekWorkerLine.extract(bytes, offset: offset))
++            })
++            return Output(lines: .dsh(lines), read: read)
+         case .gemini:
+             let extractor = reader.isDocument ? GeminiLineExtractor.extractDocument : GeminiLineExtractor.extract
+             return extract(extractor, reader: &reader, family: family, tools: false, wrap: DecodedLines.gemini)
+diff --git a/macos/Sources/AgentSpeedCore/Pricing/BundledPriceAssets.swift b/macos/Sources/AgentSpeedCore/Pricing/BundledPriceAssets.swift
+index 2e91d80..7d1853a 100644
+--- a/macos/Sources/AgentSpeedCore/Pricing/BundledPriceAssets.swift
++++ b/macos/Sources/AgentSpeedCore/Pricing/BundledPriceAssets.swift
+@@ -7,8 +7,8 @@ enum BundledPriceAssets {
+ {
+   "_comment": "API list prices for API-equivalent costs (METRICS 9). USD per million tokens. Edit by hand: raise version by one, set updated and each changed entry's checked date, add tests for new id forms, run python3 spec/tools/prices.py --write-legacy, then python3 spec/tools/prices.py. Apps sync this file from main daily; builds before schema 2 sync prices.json, generated from it (spec/NETWORK.md 3).",
+   "schema": 2,
+-  "version": 13,
+-  "updated": "2026-12-09",
++  "version": 15,
++  "updated": "2026-12-11",
+   "currency": "USD",
+   "unit": "perMillionTokens",
+   "providers": {
+@@ -677,6 +677,47 @@ enum BundledPriceAssets {
+       "checked": "2026-10-22",
+       "note": "Cache prices derived from the standard multipliers."
+     },
++    {
++      "id": "gpt-6.3-astra",
++      "provider": "openai",
++      "name": "GPT-6.3 Astra",
++      "status": "current",
++      "prices": {
++        "input": 8,
++        "cachedInput": 0.4,
++        "cacheWrite": 10,
++        "output": 40
++      },
++      "tiers": [
++        {
++          "above": 272000,
++          "input": 16,
++          "cachedInput": 0.8,
++          "cacheWrite": 20,
++          "output": 60
++        }
++      ],
++      "fast": {
++        "prices": {
++          "input": 16,
++          "cachedInput": 0.8,
++          "cacheWrite": 20,
++          "output": 80
++        },
++        "tiers": [
++          {
++            "above": 272000,
++            "input": 32,
++            "cachedInput": 1.6,
++            "cacheWrite": 40,
++            "output": 120
++          }
++        ]
++      },
++      "source": "https://developers.openai.com/api/docs/pricing",
++      "checked": "2026-12-11",
++      "note": "Cache writes (30-minute lifetime) cost 1.25x input; 12-hour writes (2.5x) are not separated in logs and are priced as 30-minute writes. No Ultrafast mode."
++    },
+     {
+       "id": "gpt-6.2-astra",
+       "provider": "openai",
+@@ -4826,6 +4867,16 @@ enum BundledPriceAssets {
+       "match": "exact",
+       "value": "ultimate",
+       "reason": "Qoder model tier; Qoder's service picks the model and its records do not name it."
++    },
++    {
++      "match": "prefix",
++      "value": "qmodel_",
++      "reason": "Qoder's own model (Qwen family), billed in Qoder credits; its records name no published model."
++    },
++    {
++      "match": "prefix",
++      "value": "qfmodel_",
++      "reason": "Qoder's own model (Qwen family), billed in Qoder credits; its records name no published model."
+     }
+   ],
+   "tests": [
+@@ -4849,6 +4900,22 @@ enum BundledPriceAssets {
+       "model": "gpt-6.1-sol",
+       "expect": "gpt-6.1-sol"
+     },
++    {
++      "model": "gpt-6.3-astra",
++      "expect": "gpt-6.3-astra"
++    },
++    {
++      "model": "openai/gpt-6.3-astra",
++      "expect": "gpt-6.3-astra"
++    },
++    {
++      "model": "gpt-6.3-astra-fast",
++      "expect": "gpt-6.3-astra fast"
++    },
++    {
++      "model": "gpt-6.3-astra-ultrafast",
++      "expect": "unknown"
++    },
+     {
+       "model": "gpt-6.2-astra",
+       "expect": "gpt-6.2-astra"
+@@ -5378,6 +5445,10 @@ enum BundledPriceAssets {
+       "model": "kimi-for-coding",
+       "expect": "unknown"
+     },
++    {
++      "model": "qmodel_latest",
++      "expect": "unknown"
++    },
+     {
+       "model": "k3.1-pro",
+       "provider": "openai",
+diff --git a/macos/Sources/AgentSpeedCore/Quota/QuotaPresence.swift b/macos/Sources/AgentSpeedCore/Quota/QuotaPresence.swift
+index b459274..12bc0ad 100644
+--- a/macos/Sources/AgentSpeedCore/Quota/QuotaPresence.swift
++++ b/macos/Sources/AgentSpeedCore/Quota/QuotaPresence.swift
+@@ -56,7 +56,7 @@ public struct QuotaApps: Equatable, Hashable, Sendable {
+                 apps.agents.insert(processClass.source)
+             } else if record.processClass == nil, !record.executable.isEmpty {
+                 if table.rules.isClaudeDesktopApp(record.executable) { apps.claudeDesktop = true }
+-                if platform.isUnder(record.executable, codexApp) { apps.codex = true }
++                if record.isCodexDesktop || platform.isUnder(record.executable, codexApp) { apps.codex = true }
+                 if platform.isUnder(record.executable, devinApp) { apps.devinDesktop = true }
+             }
+         }
+diff --git a/macos/Sources/AgentSpeedCore/Remote/RemoteRelayBundle.swift b/macos/Sources/AgentSpeedCore/Remote/RemoteRelayBundle.swift
+index 65e520d..ff2c9df 100644
+--- a/macos/Sources/AgentSpeedCore/Remote/RemoteRelayBundle.swift
++++ b/macos/Sources/AgentSpeedCore/Remote/RemoteRelayBundle.swift
+@@ -31,10 +31,43 @@ public final class RemoteRelayBundle: @unchecked Sendable {
+     }
+ 
+     private let cache = OSAllocatedUnfairLock<[RemoteArch: (Stamp, RemoteRelayExecutable)]>(initialState: [:])
++    private let extractionLock = NSLock()
++    private var extracted: [RemoteArch: (Stamp, URL)] = [:]
++    private let extractionDirectory: URL
+ 
+-    public init(directory: URL?, version: String) {
++    public init(directory: URL?, version: String, cacheDirectory: URL? = nil) {
+         self.directory = directory
+         self.version = version
++        extractionDirectory = cacheDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
++            .appendingPathComponent("AgentSpeed/Relays", isDirectory: true)
++    }
++
++    /// Relays are not loaded on local-only runs. A compressed bundle expands only the requested architecture,
++    /// into a private cache; returned URLs stay valid even after this bundle instance is released.
++    private func materialize(_ arch: RemoteArch, in directory: URL) -> URL? {
++        let raw = directory.appendingPathComponent(RemoteRelayName.bundled(arch))
++        if FileManager.default.fileExists(atPath: raw.path) { return raw }
++        let packed = raw.appendingPathExtension("lzma")
++        guard let attributes = try? FileManager.default.attributesOfItem(atPath: packed.path),
++              attributes[.type] as? FileAttributeType == .typeRegular,
++              let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else { return nil }
++        let stamp = Stamp(size: size, modified: attributes[.modificationDate] as? Date ?? .distantPast)
++        return extractionLock.withLock {
++            if let (cachedStamp, output) = extracted[arch], cachedStamp == stamp,
++               FileManager.default.fileExists(atPath: output.path) { return output }
++            do {
++                let packedData = try Data(contentsOf: packed)
++                let data = try (packedData as NSData).decompressed(using: .lzma) as Data
++                guard !data.isEmpty else { return nil }
++                let digest = FileDigest.sha256(of: data)
++                let output = extractionDirectory.appendingPathComponent(raw.lastPathComponent + "-" + digest)
++                try FileManager.default.createDirectory(at: extractionDirectory, withIntermediateDirectories: true,
++                                                       attributes: [.posixPermissions: 0o700])
++                if (try? FileDigest.sha256(of: output)) != digest { try data.write(to: output, options: .atomic) }
++                extracted[arch] = (stamp, output)
++                return output
++            } catch { return nil }
++        }
+     }
+ 
+     /// The app's relay folder and version.
+@@ -53,7 +86,7 @@ public final class RemoteRelayBundle: @unchecked Sendable {
+     /// The executable for `arch` with its digest; nil when it is missing or unreadable.
+     public func executable(for arch: RemoteArch) -> RemoteRelayExecutable? {
+         guard let directory else { return nil }
+-        let url = directory.appendingPathComponent(RemoteRelayName.bundled(arch))
++        guard let url = materialize(arch, in: directory) else { return nil }
+         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+               attributes[.type] as? FileAttributeType == .typeRegular,
+               let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else { return nil }
+diff --git a/macos/Sources/AgentSpeedCore/Traffic/Engine/ProcessTable.swift b/macos/Sources/AgentSpeedCore/Traffic/Engine/ProcessTable.swift
+index 5e19195..8fcca4a 100644
+--- a/macos/Sources/AgentSpeedCore/Traffic/Engine/ProcessTable.swift
++++ b/macos/Sources/AgentSpeedCore/Traffic/Engine/ProcessTable.swift
+@@ -13,6 +13,7 @@ final class ProcessTable {
+         var workingDirectory: String??
+         var processClass: ProcessClass?
+         var isClassified = false
++        var isCodexDesktop = false
+         /// When the listing stopped containing it.
+         var exitedMs: Int64?
+ 
+@@ -134,6 +135,10 @@ final class ProcessTable {
+         let executable = record.executable
+         let ancestorExecutables = ancestors.map { records[$0.identity]?.executable ?? "" }
+         let bundle = { inspector.bundleIdentifier(of: entry, executable: executable) }
++        // The combined desktop client retained the Codex bundle identifier when renamed to ChatGPT.
++        if !rules.platform.isWindows && executable.hasSuffix("/ChatGPT.app/Contents/MacOS/ChatGPT") {
++            records[identity]?.isCodexDesktop = bundle() == "com.openai.codex"
++        }
+         let source = rules.source(
+             executable: executable,
+             arguments: {

@@ -1,0 +1,7 @@
+* text=auto eol=lf
+Tests/Fixtures/** -text -diff
+Vendor/** linguist-vendored
+Tests/Fixtures/** linguist-vendored
+*.png binary
+# Context lines in unified diffs must preserve the first space.
+Vendor/*.patch whitespace=-blank-at-eol

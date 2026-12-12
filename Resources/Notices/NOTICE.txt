@@ -1,0 +1,11 @@
+Mac Status Hub · 状态中心
+
+本项目的代码采用 MIT 许可，见 LICENSE。
+用量读取、系统统计和回放样例基于 Agent Speed 1.11.0，版权归 zoefix。
+https://github.com/zoefix/agent-speed/tree/468829372fa2adaccbda2cc1133d4a228fe0b213
+本项目调整了事件解析、文件发现、统计和刷新频率。原始许可见 AgentSpeed-MIT.txt。
+Zstandard 1.5.7 仅用于解压，BSD 许可和来源见 Zstandard.txt、Zstandard.md。
+硬件测点资料见 https://github.com/sebhildebrandt/macos-smc/blob/main/docs/smc-keys.md
+
+本应用不隶属于各 AI 服务商。风扇仅供查看，系统负责调速。
+可选的 AI 用量监控会在本机读取会话文件。刷新额度时会调用本机客户端，可能联网。
