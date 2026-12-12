@@ -9,14 +9,26 @@ enum Page: String, CaseIterable {
     case usage = "今日用量"
     case prefs = "显示偏好"
     case services = "本机服务"
+    static let width: CGFloat = 456
+    static let header: CGFloat = 60
+    static let gap: CGFloat = 12
+    static let instrumentHeight: CGFloat = 216
+    static let belowSystem = instrumentHeight + gap
+    static let aiHeader: CGFloat = 44
+    static let providerHeight: CGFloat = 127
+    static let compactSource: CGFloat = 58
+    static let actions: CGFloat = 55
+    static func aiHeight(_ extra: Int) -> CGFloat {
+        aiHeader + providerHeight * 2 + compactSource * CGFloat(extra)
+    }
     var height: CGFloat {
         switch self {
-        case .home: return 540
-        case .mac: return 554
-        case .agents: return 570
-        case .usage: return 427
-        case .prefs: return 578
-        case .services: return 335
+        case .home: return Page.instrumentHeight + Page.aiHeight(0) + Page.actions
+        case .mac: return Page.belowSystem + 153 + Page.gap + 177 + 56
+        case .agents: return 156 + Page.aiHeight(2) + 48
+        case .usage: return 624
+        case .prefs: return 678
+        case .services: return 386
         }
     }
 }
@@ -32,7 +44,16 @@ enum Page: String, CaseIterable {
     private var bindings = [() -> Void]()
     private var trail = [Page]()
     private var sortCPU = false
-    private let width: CGFloat = 388
+    private let width = Page.width
+    private let gutter: CGFloat = 14
+    private let pad: CGFloat = 16
+    private var cardWidth: CGFloat { width - 2 * gutter }
+    private var right: CGFloat { cardWidth - pad }
+    private var homeShowsAI = false
+    private var extraSources = [SourceKind]()
+    private var liveExtras: [SourceKind] {
+        activity.sources.filter { $0.active && ($0.kind == .deepseek || $0.kind == .grokBuild) }.map(\.kind)
+    }
     private var entries = [String: String]()
     private var loading = false
     var lastService: Date?
@@ -50,7 +71,9 @@ enum Page: String, CaseIterable {
     }
     func home() {
         trail.removeAll()
-        render(.home)
+        // The dashboard is already retained while the panel is hidden.
+        // Reuse those controls on the common close/reopen path.
+        if route == .home && !bindings.isEmpty { refresh() } else { render(.home) }
     }
     func back() { render(trail.popLast() ?? .home) }
     func render(_ p: Page) {
@@ -58,21 +81,28 @@ enum Page: String, CaseIterable {
         let content = view
         bindings.removeAll(keepingCapacity: true)
         for subview in content.subviews { subview.removeFromSuperview() }
-        let size = NSSize(width: width, height: p.height)
+        extraSources = p == .home ? liveExtras : [.deepseek, .grokBuild]
+        if p == .home { homeShowsAI = activity.enabled }
+        let height: CGFloat
+        if p == .home {
+            let contentHeight = homeShowsAI ? Page.aiHeight(extraSources.count) : 162
+            height = Page.instrumentHeight + contentHeight + Page.actions
+        } else {
+            height = p.height
+        }
+        let size = NSSize(width: width, height: height)
+        (view as? Surface)?.fill = (p == .home || p == .usage) ? Palette.paper : Palette.bg
+        view.needsDisplay = true
         content.setFrameSize(size)
         preferredContentSize = size
-        heading()
+        if p != .home && p != .mac && p != .usage { heading() }
         switch p {
         case .home:
-            macSummary()
-            if activity.enabled {
-                agentList(y: 212, all: false)
-                footer(y: 494)
-            } else {
-                aiSetup()
-            }
+            instruments()
+            if homeShowsAI { agentList(y: Page.instrumentHeight, all: false) } else { aiSetup() }
+            footer(y: height - Page.actions)
         case .mac:
-            macSummary()
+            instruments()
             macDetails()
         case .agents: agentsPage()
         case .usage: usagePage()
@@ -82,79 +112,62 @@ enum Page: String, CaseIterable {
         refresh()
         resized?(p)
     }
-    func refresh() { for binding in bindings { binding() } }
+    func refresh() {
+        if route == .home && (homeShowsAI != activity.enabled || extraSources != liveExtras) {
+            render(.home)
+            return
+        }
+        for binding in bindings { binding() }
+    }
     private func bind(_ run: @escaping (Dashboard) -> Void) {
         bindings.append { [weak self] in if let self { run(self) } }
     }
     private func card(_ y: CGFloat, _ h: CGFloat) -> Surface {
-        let s = Surface(NSRect(x: 12, y: y, width: width - 24, height: h), Palette.card, 15)
+        let s = Surface(NSRect(x: gutter, y: y, width: cardWidth, height: h), Palette.card, 17)
         view.addSubview(s)
         return s
     }
     private func heading() {
-        if route == .home {
-            view.addSubview(
-                IconTile(
-                    NSRect(x: 17, y: 12, width: 28, height: 28), symbol: "waveform.path.ecg",
-                    color: .systemBlue, solid: true))
-        } else {
-            view.button(11, 9, 34, 34, "", "chevron.left", Palette.muted, help: "返回") { [weak self] in
-                self?.back()
-            }
+        view.button(14, 11, 38, 38, "", "chevron.left", Palette.muted, help: "返回") { [weak self] in
+            self?.back()
         }
-        view.text(53, 10, 164, 32, route.rawValue, 16, .semibold)
-        let hint = view.text(210, 10, 124, 32, "", 11.5, .regular, Palette.muted, .right)
+        view.text(62, 10, 168, 40, route.rawValue, 19, .semibold)
+        let hint = view.text(232, 10, 160, 40, "", 14, .medium, Palette.muted, .right)
         if route == .prefs {
-            hint.show("版本 " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Dev"))
-            view.button(339, 10, 36, 32, "", "checkmark.circle.fill", Palette.accent, help: "完成") {
+            let version =
+                Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Dev"
+            hint.show("版本 " + version)
+            view.button(402, 11, 38, 38, "", "checkmark.circle.fill", Palette.accent, help: "完成") {
                 [weak self] in self?.back()
             }
         } else {
-            bind { d in
-                if d.route == .home {
-                    hint.show(d.activity.issue ?? (d.activity.enabled ? "本机实时" : "AI 已暂停"))
-                } else {
-                    hint.show(Format.time(Date()))
-                }
-            }
-            view.button(340, 10, 34, 32, "", "slider.horizontal.3", Palette.muted, help: "显示偏好") {
+            bind { _ in hint.show(Format.time(Date())) }
+            view.button(402, 11, 38, 38, "", "slider.horizontal.3", Palette.muted, help: "显示偏好") {
                 [weak self] in self?.go(.prefs)
             }
         }
     }
     private func aiSetup() {
-        let size = NSSize(width: width, height: 421)
-        view.setFrameSize(size)
-        preferredContentSize = size
-        let box = card(212, 150)
-        box.addSubview(
-            IconTile(
-                NSRect(x: 14, y: 14, width: 26, height: 26), symbol: "lock.shield", color: Palette.accent))
-        box.text(49, 11, 288, 32, "AI 用量监控未开启", 14, .semibold)
-        box.text(14, 48, 340, 22, "开启后会在本机读取 AI 会话文件，计算速度和用量。", 12, .regular, Palette.muted)
-        box.text(14, 71, 340, 22, "刷新额度会调用已安装的客户端，可能联网。", 12, .regular, Palette.muted)
-        box.rule(103)
-        box.button(12, 109, 340, 34, " 设置 AI 监控", "slider.horizontal.3") { [weak self] in self?.go(.prefs) }
-        view.button(14, 374, 105, 32, " 本机服务", "server.rack", Palette.muted) { [weak self] in
-            self?.go(.services)
-        }
-        view.text(218, 375, 107, 30, "迷你悬浮窗", 12, .regular, Palette.muted, .right)
-        let sw = view.toggle(334, 378, "迷你悬浮窗", Pref.floating.value) { [weak self] v in
-            self?.change?(.floating, v)
-        }
-        bind { _ in
-            let st: NSControl.StateValue = Pref.floating.value ? .on : .off
-            if sw.state != st { sw.state = st }
-        }
+        let box = Surface(NSRect(x: 0, y: Page.instrumentHeight, width: width, height: 162), Palette.paper)
+        view.addSubview(box)
+        box.symbolView("lock.shield", at: NSPoint(x: 33, y: 31), size: 19, color: Palette.accent)
+        box.text(54, 15, 350, 32, "AI 用量监控未开启", 16, .semibold, Palette.ink)
+        box.text(22, 52, 412, 24, "开启后会在本机读取 AI 会话文件，计算速度和用量。", 14, .regular, Palette.muted)
+        box.text(22, 77, 412, 24, "刷新额度会调用已安装的客户端，可能联网。", 14, .regular, Palette.muted)
+        box.button(22, 111, 412, 37, " 设置 AI 监控", "slider.horizontal.3") { [weak self] in self?.go(.prefs) }
     }
     private func footer(y: CGFloat) {
-        view.button(15, y + 5, 82, 30, " 本机服务", "server.rack", Palette.muted) { [weak self] in
+        view.rule(y, 20)
+        view.button(10, y + 9, 106, 36, " 本机服务", "server.rack", Palette.muted) { [weak self] in
             self?.go(.services)
         }
-        view.button(100, y + 5, 82, 30, " 今日用量", "chart.bar", Palette.muted) { [weak self] in self?.go(.usage)
+        if homeShowsAI {
+            view.button(122, y + 9, 106, 36, " 今日用量", "chart.bar", Palette.muted) { [weak self] in
+                self?.go(.usage)
+            }
         }
-        view.text(218, y + 5, 107, 30, "迷你悬浮窗", 12, .regular, Palette.muted, .right)
-        let sw = view.toggle(334, y + 8, "迷你悬浮窗", Pref.floating.value) { [weak self] v in
+        view.text(255, y + 9, 123, 36, "迷你悬浮窗", 14, .medium, Palette.muted, .right)
+        let sw = view.toggle(394, y + 15, "迷你悬浮窗", Pref.floating.value) { [weak self] v in
             self?.change?(.floating, v)
         }
         bind { _ in
@@ -163,222 +176,308 @@ enum Page: String, CaseIterable {
         }
     }
 
-    private func macSummary() {
-        let s = card(51, 151)
-        s.text(14, 6, 174, 24, Computer.hardware, 12.5, .semibold)
-        let pressure = s.text(184, 6, 166, 24, "", 12, .medium, Palette.good, .right)
-        let fields = [
-            ("cpu", "CPU", 14.0), ("thermometer.medium", "CPU 温度", 119.0), ("memorychip", "已用内存", 230.0),
-        ]
-        var values = [NSTextField]()
-        for (i, (symbol, name, x)) in fields.enumerated() {
-            if i > 0 { s.addSubview(Surface(NSRect(x: x - 12, y: 38, width: 1, height: 48), Palette.line)) }
-            let icon = NSImageView(frame: NSRect(x: x, y: 36, width: 16, height: 17))
-            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            icon.contentTintColor = Palette.muted
-            s.addSubview(icon)
-            s.text(x + 19, 33, 88, 23, name, 12, .regular, Palette.muted)
-            let space: [CGFloat] = [90, 99, 122]
-            values.append(s.text(x, 53, space[i], 33, "—", 21, .semibold, .labelColor, .left, mono: true))
-        }
-        s.rule(92)
-        s.text(14, 96, 80, 25, "整机网速", 12, .regular, Palette.muted)
-        let up = s.text(89, 96, 121, 25, "", 12.5, .medium, Palette.good, .right, mono: true)
-        let down = s.text(216, 96, 133, 25, "", 12.5, .medium, Palette.accent, .right, mono: true)
-        s.text(14, 119, 79, 25, "风扇转速", 12, .regular, Palette.muted)
-        let fan = s.text(93, 119, 124, 25, "", 13, .medium, .labelColor, .left, mono: true)
-        if route == .home {
-            s.text(228, 119, 121, 25, "占用详情   ›", 12, .medium, Palette.accent, .right)
-            s.button(0, 0, s.bounds.width, 151, "", nil, Palette.muted, help: "打开系统占用和应用排行") { [weak self] in
-                self?.go(.mac)
+    private func instruments() {
+        let header = InstrumentPanel(
+            NSRect(x: 0, y: 0, width: width, height: Page.instrumentHeight), .clear, 21)
+        view.addSubview(header)
+        let white = NSColor.white
+        let subtle = DialInk.ice
+        if route == .mac {
+            header.button(12, 8, 42, 40, "", "chevron.left", white, help: "返回") { [weak self] in self?.back()
             }
         } else {
-            s.text(213, 119, 136, 25, "仅查看 · 系统调速", 11.5, .regular, Palette.muted, .right)
+            header.symbolView("laptopcomputer", at: NSPoint(x: 34, y: 28), size: 18, color: white)
+        }
+        let hardware = Computer.hardware.replacingOccurrences(of: "   ·   ", with: "  ·  ")
+        let machine = header.text(54, 11, 195, 34, hardware, 15, .semibold, white)
+        if route == .home {
+            let end = min(258, 62 + ceil(machine.intrinsicContentSize.width))
+            header.symbolView("chevron.right", at: NSPoint(x: end, y: 28), size: 11, color: subtle)
+        }
+        machine.toolTip = Computer.hardware
+        let dot = Surface(NSRect(x: 277, y: 24, width: 8, height: 8), DialInk.teal, 4)
+        header.addSubview(dot)
+        let pressure = header.text(292, 11, 104, 34, "", 13.5, .medium, subtle)
+        let cpuRing = UtilizationDial(x: 23, y: 62, size: 64, symbol: "cpu", tint: DialInk.teal)
+        let ramRing = UtilizationDial(x: 214, y: 62, size: 64, symbol: "memorychip", tint: DialInk.periwinkle)
+        header.addSubview(cpuRing)
+        header.addSubview(ramRing)
+        header.text(101, 61, 111, 24, "CPU 占用", 14, .medium, subtle)
+        header.text(292, 61, 144, 24, "已用内存", 14, .medium, subtle)
+        let cpu = header.text(100, 86, 114, 38, "—", 29, .semibold, white, .left, mono: true)
+        let ram = header.text(291, 86, 146, 38, "—", 29, .semibold, white, .left, mono: true)
+        ram.setAccessibilityLabel("已用内存")
+        let divider = Surface(NSRect(x: 22, y: 144, width: width - 44, height: 0.5), DialInk.line)
+        header.addSubview(divider)
+        let spec: [(String, String, CGFloat, CGFloat, NSColor)] = [
+            ("thermometer.medium", "温度", 22, 94, subtle),
+            ("fan", "风扇", 126, 96, subtle),
+            ("arrow.up", "上传", 231, 100, DialInk.teal),
+            ("arrow.down", "下载", 336, 100, DialInk.periwinkle),
+        ]
+        var labels = [NSTextField]()
+        var values = [NSTextField]()
+        for (symbol, title, x, w, color) in spec {
+            header.symbolView(symbol, at: NSPoint(x: x + 8, y: 164), size: 13, color: color)
+            labels.append(header.text(x + 21, 153, w - 21, 22, title, 13, .medium, subtle))
+            values.append(header.text(x, 175, w, 27, "—", 16, .semibold, white, .left, mono: true))
+        }
+        // The two attributed runs share a baseline. Only the numeric part is emphasized.
+        func value(_ field: NSTextField, _ number: String, _ unit: String, _ size: CGFloat) {
+            guard field.stringValue != number + unit else { return }
+            let s = NSMutableAttributedString(
+                string: number,
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold),
+                    .foregroundColor: white,
+                ])
+            if !unit.isEmpty {
+                s.append(
+                    NSAttributedString(
+                        string: unit,
+                        attributes: [
+                            .font: NSFont.monospacedDigitSystemFont(
+                                ofSize: size > 20 ? 14 : 13, weight: .medium), .foregroundColor: subtle,
+                        ]))
+            }
+            field.attributedStringValue = s
         }
         bind { d in
             let m = d.sys
-            pressure.show("●  内存压力" + m.pressure)
-            pressure.textColor =
-                m.levels.pressure == 1
-                ? Palette.good : (m.levels.pressure == 4 ? NSColor.systemRed : Palette.amber)
-            values[0].show(m.busy.map { "\($0)%" } ?? "—")
-            values[1].show(m.temperature)
-            values[1].toolTip =
-                m.cooling.probes > 0 ? "CPU 的 \(m.cooling.probes) 个有效温度测点平均值" : "温度不可用，显示系统热状态"
-            let memory = values[2]
-            let detail = m.memory == nil ? "" : "  " + m.ramAmount
-            if memory.stringValue != m.ramPercent + detail {
-                let value = NSMutableAttributedString(
-                    string: m.ramPercent,
-                    attributes: [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 21, weight: .semibold),
-                        .foregroundColor: NSColor.labelColor,
-                    ])
-                value.append(
-                    NSAttributedString(
-                        string: detail,
-                        attributes: [
-                            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
-                            .foregroundColor: Palette.muted,
-                        ]))
-                memory.attributedStringValue = value
-                memory.setAccessibilityLabel("已用内存")
-                memory.setAccessibilityValue(m.ramPercent + detail)
+            let color: NSColor
+            switch m.levels.pressure {
+            case 1: color = DialInk.teal
+            case 2: color = DialInk.attention
+            case 4: color = DialInk.critical
+            default: color = subtle
             }
-            up.show("↑  " + Format.rate(m.up))
-            down.show("↓  " + Format.rate(m.down))
-            fan.show(m.fan)
+            if dot.fill != color {
+                dot.fill = color
+                dot.needsDisplay = true
+            }
+            pressure.show("内存压力" + m.pressure)
+            cpuRing.show(m.busy)
+            ramRing.show(m.memory.map { Int($0.percent) })
+            cpu.show(m.busy.map { "\($0)%" } ?? "—")
+            let ramSize: CGFloat = (m.memory?.percent == 100 && m.ramAmount.count > 7) ? 26 : 29
+            value(ram, m.ramPercent, m.memory == nil ? "" : "  " + m.ramAmount, ramSize)
+            let thermal = m.cooling.cpuC.isFinite
+            labels[0].show(thermal ? "温度" : "热状态")
+            value(
+                values[0], thermal ? String(format: "%.1f", m.cooling.cpuC) : m.thermalText,
+                thermal ? " °C" : "", 16)
+            for (field, reading) in zip(values.dropFirst(), [m.fan, Format.rate(m.up), Format.rate(m.down)]) {
+                let parts = reading.split(separator: " ", maxSplits: 1)
+                value(field, String(parts[0]), parts.count > 1 ? " " + parts[1] : "", 16)
+            }
+        }
+        if route == .home {
+            header.button(0, 0, width, Page.instrumentHeight, "", nil, white, help: "打开系统占用和应用排行") {
+                [weak self] in self?.go(.mac)
+            }
+        } else {
+            values[0].toolTip = "可用 CPU 温度测点的平均值，读取失败时显示系统热状态"
+            values[1].toolTip = "仅读取转速，风扇由 macOS 自动调节"
+        }
+        header.button(398, 9, 40, 38, "", "slider.horizontal.3", white, help: "显示偏好") { [weak self] in
+            self?.go(.prefs)
         }
     }
 
     private func agentList(y: CGFloat, all: Bool) {
-        let ai = activity
-        let count = all ? 4 : 2
-        let rowHeight: CGFloat = all ? 54 : 52
-        let start: CGFloat = 36
-        let qTop = start + CGFloat(count) * rowHeight
-        let box = card(y, qTop + 139)
-        let title = box.text(14, 6, 235, 24, all ? "按来源查看" : "AI 任务", 13, .semibold)
-        box.button(256, 4, 100, 28, all ? "今日用量  ›" : "全部来源  ›") { [weak self] in
+        let box = Surface(
+            NSRect(x: 0, y: y, width: width, height: Page.aiHeight(extraSources.count)), Palette.paper)
+        view.addSubview(box)
+        box.text(22, 6, 108, 36, all ? "按来源查看" : "AI 任务", 17, .semibold, Palette.ink)
+        let hint = box.text(132, 6, 184, 36, "", 13, .regular, Palette.muted)
+        box.button(width - 108, 7, 101, 34, all ? "今日用量  ›" : "全部来源  ›", nil, Palette.accent) { [weak self] in
             self?.go(all ? .usage : .agents)
         }
-        for i in 0..<count {
-            let y = start + CGFloat(i) * rowHeight
-            box.rule(y)
-            let tile = Surface(NSRect(x: 14, y: y + 12, width: 29, height: 29), .clear, 9)
-            box.addSubview(tile)
-            let image = NSImageView(frame: tile.bounds.insetBy(dx: 5, dy: 5))
-            tile.addSubview(image)
-            let name = box.text(52, y + 5, 184, 22, "", 13.5, .semibold)
-            let detail = box.text(52, y + 26, 193, 19, "", 11.5, .regular, Palette.muted)
-            let speed = box.text(236, y + 7, 113, 36, "", 14, .semibold, .labelColor, .right, mono: true)
-            var previous: SourceKind?
-            bind { d in
-                let data = all ? d.activity.sources : d.activity.headline
-                let item =
-                    data.indices.contains(i) ? data[i] : SourceLine(kind: SourceKind.hubList[i], note: "读取中")
-                if previous != item.kind {
-                    previous = item.kind
-                    let ink = Palette.color(item.kind)
-                    tile.fill = ink.withAlphaComponent(0.12)
-                    tile.needsDisplay = true
-                    image.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)
-                    image.contentTintColor = ink
-                    name.show(item.kind.title)
-                }
-                let status = item.details
-                if detail.stringValue != status {
-                    detail.show(status)
-                    detail.toolTip = status
-                }
-                if let rate = item.rate {
-                    speed.show(rate + " tok/s")
-                    speed.textColor = .labelColor
-                } else {
-                    speed.show(
-                        item.active
-                            ? (item.note == "工具执行中" ? "工具中" : "等待")
-                            : (item.totals.requests > 0 ? "\(item.totals.requests) 次" : "—"))
-                    speed.textColor = item.active ? Palette.amber : Palette.muted
-                }
-            }
-        }
         bind { d in
-            let count = d.activity.sources.filter { $0.active }.count
-            title.show(all ? "按来源查看" : (count > 2 ? "AI 任务  ·  \(count) 个来源活跃" : "AI 任务"))
+            let a = d.activity
+            let count = a.sources.filter { $0.active }.count
+            hint.show(a.issue ?? (a.enabled ? (count > 1 ? "\(count) 个来源活跃" : "") : "已暂停"))
         }
-        for (i, isGemini) in [false, true].enumerated() {
-            let top = qTop + CGFloat(i) * 67
-            box.rule(top)
-            let source = isGemini ? "Antigravity · Gemini" : "Codex"
-            let ink = isGemini ? NSColor.systemPurple : Palette.accent
-            box.text(14, top + 3, 151, 26, source, 12.4, .semibold)
-            let quota = box.text(165, top + 3, 113, 26, "", 12.5, .semibold, .labelColor, .right, mono: true)
-            let marker = box.button(
-                284, top + 1, 30, 30, "", "pin", Palette.muted, help: "将 " + source + " 额度显示在菜单栏"
-            ) { [weak self] in
-                guard let self else { return }
-                let option: BarQuota = isGemini ? .geminiWeek : .codex
-                self.quotaSelection?(option, self.activity.showUsed)
+        var top = Page.aiHeader
+        for kind in [SourceKind.codex, .antigravity] + extraSources {
+            if top > Page.aiHeader { box.rule(top, 22) }
+            let quota = kind == .codex || kind == .antigravity
+            sourceHeader(kind, in: box, top: top, all: all)
+            if quota { balanceLine(kind, in: box, top: top) }
+            top += quota ? Page.providerHeight : Page.compactSource
+        }
+    }
+
+    private func sourceHeader(_ kind: SourceKind, in box: Surface, top: CGFloat, all: Bool) {
+        let gemini = kind == .antigravity
+        box.addSubview(SourceMark(kind, x: 22, y: top + 11))
+        let title = gemini ? "Antigravity · Gemini" : kind.title
+        box.text(72, top + 7, 194, 24, title, 16, .semibold, Palette.ink)
+        let detail = box.text(72, top + 30, 218, 23, "", 13.5, .regular, Palette.muted)
+        let speed = box.text(
+            294, top + 5, width - 316, 47, "", 18, .semibold, Palette.ink, .right, mono: true)
+        let dot = Surface(NSRect(x: 51, y: top + 40, width: 12, height: 12), Palette.paper, 6)
+        let led = Surface(NSRect(x: 2, y: 2, width: 8, height: 8), Palette.good, 4)
+        dot.addSubview(led)
+        box.addSubview(dot)
+        bind { d in
+            let a = d.activity
+            let live = all ? nil : a.headline.first(where: { $0.kind == kind })
+            let item =
+                live ?? a.sources.first(where: { $0.kind == kind }) ?? SourceLine(kind: kind, note: "读取中")
+            dot.isHidden = !item.active
+            let light = item.rate == nil ? Palette.amber : Palette.good
+            if light != led.fill {
+                led.fill = light
+                led.needsDisplay = true
             }
-            let fetch = box.button(
-                319, top + 1, 33, 30, "", "arrow.clockwise", ink, help: "通过本机客户端刷新 " + source + " 额度，可能联网"
-            ) { [weak ai] in
-                if isGemini { ai?.fetchGemini() } else { ai?.refresh() }
-            }
-            let meter = Meter(NSRect(x: 14, y: top + 31, width: 336, height: 5), Palette.line, 2.5)
-            meter.tint = ink
-            box.addSubview(meter)
-            let reset = box.text(14, top + 38, 177, 24, "", 11.3, .regular, Palette.muted)
-            let stamp = box.text(176, top + 38, 174, 24, "", 11.3, .regular, Palette.muted, .right)
-            var wasPinned: Bool?
-            bind { d in
-                let a = d.activity
-                let current = isGemini ? (a.geminiWeek ?? a.geminiFive) : a.limit
-                let balance = isGemini ? a.geminiBalance : a.balance
-                let error = isGemini ? a.agyError : a.refreshError
-                let busy = isGemini ? a.agyBusy : a.refreshing
-                let pinned = isGemini ? a.quotaChoice.usesGemini : a.quotaChoice == .codex
-                if pinned != wasPinned {
-                    marker.image = NSImage(
-                        systemSymbolName: pinned ? "pin.fill" : "pin", accessibilityDescription: nil)?
-                        .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
-                    marker.contentTintColor = pinned ? ink : Palette.muted
-                    marker.toolTip = pinned ? "菜单栏当前显示 " + source : "点按切换菜单栏为 " + source
-                    marker.setAccessibilityValue(pinned ? "已固定" : "未固定")
-                    wasPinned = pinned
-                }
-                marker.isEnabled = a.enabled
-                if fetch.isEnabled != (a.enabled && !busy) { fetch.isEnabled = a.enabled && !busy }
-                if let limit = current {
-                    quota.show(
-                        (limit.isWeek ? "周额度剩余 " : limit.label + "剩余 ") + String(limit.remaining) + "%")
-                    meter.amount = Double(limit.remaining) / 100
-                    reset.show(limit.reset.map { Format.time($0, day: true) + " 重置" } ?? "重置时间未知")
-                    let tip = balance?.limits.map { w in
-                        let time = w.reset.map { Format.time($0, day: true) + " 重置" } ?? ""
-                        return w.label + "额度  " + (w.valid(Date()) ? "剩余 \(w.remaining)%  " + time : "待更新")
-                    }.joined(separator: "\n")
-                    if tip != quota.toolTip {
-                        quota.toolTip = tip
-                        stamp.toolTip = tip
+            let duplicate =
+                item.model?.lowercased() == kind.title.lowercased()
+                || (gemini && item.model?.lowercased() == "gemini")
+            let status = duplicate ? item.note : item.details
+            if detail.toolTip != status {
+                detail.toolTip = status
+                // The current task state must remain visible even with very long model names.
+                let font = detail.font!
+                let available = detail.frame.width - 4
+                if (status as NSString).size(withAttributes: [.font: font]).width <= available {
+                    detail.show(status)
+                } else if let raw = item.model {
+                    var model = String(raw.prefix(48))
+                    let tail = "… · " + item.note
+                    while !model.isEmpty
+                        && ((model + tail) as NSString).size(withAttributes: [.font: font]).width > available
+                    {
+                        model.removeLast()
                     }
+                    detail.show(model.isEmpty ? item.note : model + tail)
                 } else {
-                    meter.amount = nil
-                    quota.show(!a.enabled ? "已暂停" : busy ? "查询中…" : "待更新")
-                    reset.show(a.enabled ? (busy ? "正在读取额度" : "暂无有效额度记录") : "在显示偏好中开启 AI 读取")
-                    quota.toolTip = nil
-                    stamp.toolTip = nil
+                    detail.show(item.note)
                 }
-                let updated =
-                    balance.map { Format.time($0.stamp, day: !Calendar.current.isDateInToday($0.stamp)) }
-                    ?? ""
-                var status = updated.isEmpty ? "点右侧刷新" : "更新于 " + updated
-                if let main = current,
-                    let extra = balance?.limits.first(where: {
-                        $0.minutes != main.minutes && $0.valid(Date())
-                    })
-                {
-                    status = extra.label + "剩余 \(extra.remaining)%  ·  " + updated
+            }
+            if let rate = item.rate {
+                if speed.stringValue != rate + " tok/s" {
+                    let text = NSMutableAttributedString(
+                        string: rate,
+                        attributes: [
+                            .font: NSFont.monospacedDigitSystemFont(ofSize: 18, weight: .semibold),
+                            .foregroundColor: Palette.ink,
+                        ])
+                    text.append(
+                        NSAttributedString(
+                            string: " tok/s",
+                            attributes: [
+                                .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+                                .foregroundColor: Palette.muted,
+                            ]))
+                    let alignment = NSMutableParagraphStyle()
+                    alignment.alignment = .right
+                    text.addAttribute(
+                        .paragraphStyle, value: alignment, range: NSRange(location: 0, length: text.length))
+                    speed.attributedStringValue = text
                 }
-                if !a.enabled {
-                    status = ""
-                } else if busy {
-                    status = "查询中…"
-                } else if let error {
-                    status = error
+            } else {
+                let output =
+                    item.active
+                    ? (item.note == "工具执行中" ? "工具中" : "等待")
+                    : (item.totals.requests > 0 ? "今日 \(Format.count(item.totals.requests)) 次" : "—")
+                if speed.stringValue != output {
+                    speed.font = .monospacedDigitSystemFont(ofSize: 14, weight: .medium)
+                    speed.alignment = .right
+                    speed.textColor = item.active ? Palette.amber : Palette.muted
+                    speed.show(output)
                 }
-                stamp.show(status)
-                stamp.textColor = error == nil ? Palette.muted : Palette.amber
             }
         }
     }
+    private func balanceLine(_ kind: SourceKind, in box: Surface, top: CGFloat) {
+        let ai = activity
+        let isGemini = kind == .antigravity
+        let source = isGemini ? "Antigravity · Gemini" : "Codex"
+        let ink = Palette.color(kind)
+        let quota = box.text(22, top + 61, 133, 28, "", 14, .medium, Palette.ink, .left, mono: true)
+        let marker = box.button(
+            365, top + 58, 34, 34, "", "pin", Palette.muted, help: "将 " + source + " 额度显示在菜单栏"
+        ) { [weak self] in
+            guard let self else { return }
+            let option: BarQuota = isGemini ? .geminiWeek : .codex
+            self.quotaSelection?(option, self.activity.showUsed)
+        }
+        let fetch = box.button(
+            407, top + 58, 34, 34, "", "arrow.clockwise", Palette.muted,
+            help: "通过本机客户端刷新 " + source + " 额度，可能联网"
+        ) { [weak ai] in
+            if isGemini { ai?.fetchGemini() } else { ai?.refresh() }
+        }
+        let meter = Meter(NSRect(x: 159, y: top + 72, width: 195, height: 6), Palette.line, 3)
+        meter.tint = ink
+        box.addSubview(meter)
+        let reset = box.text(22, top + 91, 178, 24, "", 13, .regular, Palette.muted)
+        let stamp = box.text(204, top + 91, width - 226, 24, "", 13, .regular, Palette.muted, .right)
+        var wasPinned: Bool?
+        bind { d in
+            let a = d.activity
+            let current = isGemini ? (a.geminiWeek ?? a.geminiFive) : a.limit
+            let balance = isGemini ? a.geminiBalance : a.balance
+            let error = isGemini ? a.agyError : a.refreshError
+            let busy = isGemini ? a.agyBusy : a.refreshing
+            let pinned = isGemini ? a.quotaChoice.usesGemini : a.quotaChoice == .codex
+            if pinned != wasPinned {
+                marker.image = NSImage(
+                    systemSymbolName: pinned ? "pin.fill" : "pin", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
+                marker.contentTintColor = pinned ? ink : Palette.muted
+                marker.toolTip = pinned ? "菜单栏当前显示 " + source : "点按切换菜单栏为 " + source
+                marker.setAccessibilityValue(pinned ? "已固定" : "未固定")
+                wasPinned = pinned
+            }
+            marker.isEnabled = a.enabled
+            if fetch.isEnabled != (a.enabled && !busy) { fetch.isEnabled = a.enabled && !busy }
+            if let limit = current {
+                quota.show((limit.isWeek ? "周额度剩余 " : limit.label + "剩余 ") + String(limit.remaining) + "%")
+                meter.amount = Double(limit.remaining) / 100
+                reset.show(limit.reset.map { Format.time($0, day: true) + " 重置" } ?? "重置时间未知")
+                let tip = balance?.limits.map { w in
+                    let time = w.reset.map { Format.time($0, day: true) + " 重置" } ?? ""
+                    return w.label + "额度  " + (w.valid(Date()) ? "剩余 \(w.remaining)%  " + time : "待更新")
+                }.joined(separator: "\n")
+                if tip != quota.toolTip { quota.toolTip = tip }
+            } else {
+                meter.amount = nil
+                quota.show(!a.enabled ? "已暂停" : busy ? "查询中…" : "待更新")
+                reset.show(a.enabled ? (busy ? "正在读取额度" : "暂无有效额度记录") : "在显示偏好中开启 AI 读取")
+                quota.toolTip = nil
+            }
+            let updated =
+                balance.map { Format.time($0.stamp, day: !Calendar.current.isDateInToday($0.stamp)) } ?? ""
+            var status = updated.isEmpty ? "点右侧刷新" : "更新于 " + updated
+            if let main = current, let balance,
+                let extra = balance.limits.first(where: { $0.minutes != main.minutes && $0.valid(Date()) })
+            {
+                let when = Calendar.current.isDateInToday(balance.stamp) ? updated : "上次记录"
+                status = extra.label + "剩余 \(extra.remaining)%  ·  " + when
+            }
+            if !a.enabled {
+                status = ""
+            } else if busy {
+                status = "查询中…"
+            } else if let error {
+                status = error
+            }
+            stamp.show(status)
+            let tip = balance.map {
+                (quota.toolTip.map { $0 + "\n" } ?? "") + "更新于 " + Format.time($0.stamp, day: true)
+            }
+            if tip != stamp.toolTip { stamp.toolTip = tip }
+            stamp.textColor = error == nil ? Palette.muted : Palette.amber
+        }
+    }
     private func agentsPage() {
-        let box = card(51, 71)
-        box.text(14, 5, 152, 23, "当前总输出", 12, .medium, Palette.muted)
-        let rate = box.text(14, 27, 182, 34, "", 22, .semibold, .labelColor, .left, mono: true)
-        let count = box.text(170, 8, 178, 23, "", 12, .regular, Palette.good, .right)
-        let total = box.text(180, 33, 168, 25, "", 12, .regular, Palette.muted, .right)
+        let box = card(Page.header, 84)
+        box.text(pad, 10, 180, 28, "当前总输出", 14, .medium, Palette.muted)
+        let rate = box.text(pad, 39, 220, 38, "", 25, .semibold, .labelColor, .left, mono: true)
+        let count = box.text(236, 10, right - 236, 28, "", 14, .regular, Palette.good, .right)
+        let total = box.text(236, 44, right - 236, 28, "", 14, .regular, Palette.muted, .right)
         bind { d in
             let a = d.activity
             rate.show(a.totalRate > 0 ? a.speedLabel + " tok/s" : a.speedLabel)
@@ -386,53 +485,27 @@ enum Page: String, CaseIterable {
             count.show(k > 0 ? "●  \(k) 个来源活跃" : "当前无活跃来源")
             total.show("今日 " + Format.count(a.sum.requests) + " 次调用")
         }
-        agentList(y: 132, all: true)
-        view.text(17, 530, 354, 29, "≈ 为估算速度。未留下用量记录的会话无法计速。", 11.5, .regular, Palette.muted)
+        agentList(y: 156, all: true)
+        view.text(
+            22, Page.agents.height - 40, width - 44, 30, "≈ 表示估算速度。没有用量记录的会话无法计速。", 13.5, .regular,
+            Palette.muted)
     }
     private func usagePage() {
-        let box = card(51, 316)
-        box.text(14, 11, 186, 21, "今天的输出  ·  本机", 12, .medium, Palette.muted)
-        let sum = box.text(14, 34, 228, 35, "", 23, .semibold, .labelColor, .left, mono: true)
-        let requests = box.text(230, 35, 118, 30, "", 12.5, .medium, Palette.muted, .right)
-        box.rule(78)
-        for (i, k) in SourceKind.hubList.enumerated() {
-            let y = 85 + CGFloat(i) * 43
-            box.text(14, y, 127, 40, k.title, 13, .medium)
-            let n = box.text(138, y, 75, 40, "", 12, .regular, Palette.muted, .right, mono: true)
-            let o = box.text(213, y, 135, 40, "", 14, .semibold, .labelColor, .right, mono: true)
-            if i < 3 { box.rule(y + 41) }
-            bind { d in
-                let v = d.activity.sources[i].totals
-                let line = d.activity.sources[i]
-                if !d.activity.enabled || (line.note == "暂无本机记录" && v.requests == 0) {
-                    n.show("—")
-                    o.show(d.activity.enabled ? "暂无记录" : "已暂停")
-                    return
-                }
-                n.show(Format.count(v.requests) + " 次")
-                o.show(Format.count(v.output) + " tok")
-            }
-        }
-        box.rule(262)
-        let foot = box.text(14, 269, 336, 35, "", 12, .regular, Palette.muted)
-        bind { d in
-            let t = d.activity.sum
-            sum.show(d.activity.enabled ? Format.count(t.output) + " tok" : "监控已暂停")
-            requests.show(Format.count(t.requests) + " 次调用")
-            foot.show(
-                d.activity.issue ?? "输入 \(Format.count(t.input))   ·   其中缓存 \(Format.count(t.cachedInput))")
-        }
-        view.text(17, 372, 354, 22, "按本地日期汇总，包含可读取的桌面、CLI 与 API 回执。", 11.5, .regular, Palette.muted)
-        view.text(17, 395, 354, 22, "仅读取原始记录，不修改其他软件的历史库。", 11.5, .regular, Palette.muted)
+        let usage = DailyUsageView(
+            frame: view.bounds,
+            back: { [weak self] in self?.back() },
+            preferences: { [weak self] in self?.go(.prefs) })
+        view.addSubview(usage)
+        bind { d in usage.refresh(UsageSnapshot(d.activity)) }
     }
     private func macDetails() {
-        let box = card(212, 126)
-        box.text(14, 4, 80, 28, "近 1 分钟", 12, .medium)
-        box.text(169, 4, 76, 28, "●  CPU", 12, .regular, Palette.accent, .right)
-        box.text(251, 4, 97, 28, "●  内存占用", 12, .regular, Palette.good, .right)
-        let spark = Spark(NSRect(x: 14, y: 35, width: 335, height: 51), .clear)
+        let box = card(Page.belowSystem, 153)
+        box.text(pad, 6, 120, 32, "近 1 分钟", 15, .semibold)
+        box.text(191, 6, 92, 32, "●  CPU", 14, .medium, Palette.good, .right)
+        box.text(289, 6, right - 289, 32, "●  内存占用", 14, .medium, Palette.accent, .right)
+        let spark = Spark(NSRect(x: pad, y: 43, width: right - pad, height: 63), .clear)
         box.addSubview(spark)
-        let mem = box.text(14, 91, 337, 27, "", 11.5, .regular, Palette.muted)
+        let mem = box.text(pad, 111, right - pad, 32, "", 13.5, .regular, Palette.muted)
         bind { d in
             let s = d.sys
             if s.trend.last?.0 != spark.values.last?.0 { spark.values = s.trend }
@@ -441,23 +514,23 @@ enum Page: String, CaseIterable {
                 "压缩 \(Format.size(s.levels.compressed))   ·   交换 \(Format.size(s.levels.swapped))   ·   近 \(max(1,s.swapAge)) 秒换出 \(change)"
             )
         }
-        let rank = card(348, 149)
-        let title = rank.text(14, 5, 206, 28, "", 12.5, .semibold)
+        let rank = card(Page.belowSystem + 153 + Page.gap, 177)
+        let title = rank.text(pad, 5, 222, 34, "", 15, .semibold)
         let segment = NSSegmentedControl(
             labels: ["内存", "CPU"], trackingMode: .selectOne, target: self, action: #selector(rankChanged(_:)))
-        segment.controlSize = .small
-        segment.frame = NSRect(x: 229, y: 5, width: 123, height: 27)
+        segment.frame = NSRect(x: 265, y: 7, width: 148, height: 30)
         segment.selectedSegment = sortCPU ? 1 : 0
         segment.setAccessibilityLabel("排行依据")
         rank.addSubview(segment)
         var names = [NSTextField]()
         var readings = [NSTextField]()
         for i in 0..<3 {
-            let y = 37 + CGFloat(i) * 35
+            let y = 44 + CGFloat(i) * 42
             rank.rule(y)
-            rank.text(14, y + 1, 20, 34, "\(i+1)", 11.5, .medium, Palette.muted)
-            names.append(rank.text(34, y + 1, 207, 34, "", 13, .medium))
-            readings.append(rank.text(243, y + 1, 105, 34, "", 13, .medium, .labelColor, .right, mono: true))
+            rank.text(pad, y, 24, 42, "\(i+1)", 14, .medium, Palette.muted)
+            names.append(rank.text(42, y, 241, 42, "", 15, .medium))
+            readings.append(
+                rank.text(289, y, right - 289, 42, "", 15, .semibold, .labelColor, .right, mono: true))
         }
         bind { d in
             title.show(d.sortCPU ? "应用排行  ·  单核 100%" : "应用排行  ·  物理内存")
@@ -476,10 +549,10 @@ enum Page: String, CaseIterable {
                     d.sortCPU ? String(format: "%.1f%%", list[i].percent) : Format.size(list[i].footprint))
             }
         }
-        view.button(15, 506, 136, 32, " 活动监视器", "waveform.path.ecg", Palette.accent) { [weak self] in
-            self?.launch("/System/Applications/Utilities/Activity Monitor.app")
+        view.button(14, Page.mac.height - 47, 126, 36, " 活动监视器", "waveform.path.ecg", Palette.accent) {
+            [weak self] in self?.launch("/System/Applications/Utilities/Activity Monitor.app")
         }
-        view.button(251, 506, 120, 32, " 系统设置", "gearshape", Palette.accent) { [weak self] in
+        view.button(336, Page.mac.height - 47, 106, 36, " 系统设置", "gearshape", Palette.accent) { [weak self] in
             self?.launch("/System/Applications/System Settings.app")
         }
     }
@@ -493,34 +566,35 @@ enum Page: String, CaseIterable {
     }
     private func settings() {
         func group(_ y: CGFloat, _ title: String, _ prefs: [Pref]) {
-            let box = card(y, 32 + CGFloat(prefs.count) * 36 + 5)
-            box.text(14, 4, 314, 26, title, 12, .semibold, Palette.muted)
+            let box = card(y, 38 + CGFloat(prefs.count) * 44 + 6)
+            box.text(pad, 5, right - pad, 32, title, 14, .semibold, Palette.muted)
             for (i, p) in prefs.enumerated() {
-                let top = 32 + CGFloat(i) * 36
+                let top = 38 + CGFloat(i) * 44
                 if i > 0 { box.rule(top) }
-                box.text(14, top, 268, 36, p.title)
-                let toggle = box.toggle(313, top + 6, p.title, p.value) { [weak self] v in
+                box.text(pad, top, 312, 44, p.title)
+                let toggle = box.toggle(371, top + 10, p.title, p.value) { [weak self] v in
                     self?.change?(p, v)
                     self?.refresh()
                 }
                 if p == .autoAgy || p == .aiBar { bind { d in toggle.isEnabled = d.activity.enabled } }
             }
         }
-        group(51, "菜单栏", [.network, .processor, .ram, .aiBar, .compact])
-        let panel = card(278, 93)
-        panel.text(14, 8, 126, 34, "菜单栏额度")
-        let options = NSPopUpButton(frame: NSRect(x: 138, y: 9, width: 215, height: 31), pullsDown: false)
+        group(Page.header, "菜单栏", [.network, .processor, .ram, .aiBar, .compact])
+        let panel = card(336, 102)
+        panel.text(pad, 4, 138, 44, "菜单栏额度")
+        let options = NSPopUpButton(frame: NSRect(x: 163, y: 10, width: 252, height: 32), pullsDown: false)
+        options.font = NSFont.systemFont(ofSize: 14)
         options.addItems(withTitles: BarQuota.allCases.map(\.title))
         options.target = self
         options.action = #selector(chooseQuota(_:))
         options.setAccessibilityLabel("菜单栏额度")
         panel.addSubview(options)
-        panel.rule(46)
-        panel.text(14, 51, 132, 34, "菜单栏百分比")
+        panel.rule(51)
+        panel.text(pad, 54, 142, 44, "菜单栏百分比")
         let percent = NSSegmentedControl(
             labels: ["剩余", "已用"], trackingMode: .selectOne, target: self, action: #selector(choosePercent(_:))
         )
-        percent.frame = NSRect(x: 182, y: 54, width: 168, height: 28)
+        percent.frame = NSRect(x: 164, y: 61, width: 250, height: 30)
         percent.setAccessibilityLabel("菜单栏额度百分比")
         panel.addSubview(percent)
         bind { d in
@@ -531,14 +605,14 @@ enum Page: String, CaseIterable {
             if percent.selectedSegment != selected { percent.selectedSegment = selected }
             percent.isEnabled = a.quotaChoice != .off
         }
-        group(381, "独立功能", [.watch, .autoAgy, .floating])
-        view.button(12, 532, 118, 32, " 关于与许可", "info.circle", Palette.muted) { [weak self] in
+        group(450, "独立功能", [.watch, .autoAgy, .floating])
+        view.button(14, 634, 125, 36, " 关于与许可", "info.circle", Palette.muted) { [weak self] in
             if let url = Bundle.main.resourceURL?.appendingPathComponent("Notices") {
                 self?.closePanel?()
                 NSWorkspace.shared.open(url)
             }
         }
-        view.button(250, 532, 125, 32, " 退出状态中心", "power", Palette.muted) { NSApp.terminate(nil) }
+        view.button(300, 634, 142, 36, " 退出状态中心", "power", Palette.muted) { NSApp.terminate(nil) }
     }
     @objc private func chooseQuota(_ sender: NSPopUpButton) {
         let i = sender.indexOfSelectedItem
@@ -551,19 +625,21 @@ enum Page: String, CaseIterable {
     private func servicePage() {
         let labels = LocalServices.selected
         let jobs = LocalServices.installedJobs(entries, labels: labels)
-        let bottom = 65 + CGFloat(max(1, jobs.count)) * 42
-        let size = NSSize(width: width, height: bottom + 102)
+        let bottom = 76 + CGFloat(max(1, jobs.count)) * 50
+        let size = NSSize(width: width, height: bottom + 116)
         view.setFrameSize(size)
         preferredContentSize = size
-        let box = card(51, bottom - 51)
-        if jobs.isEmpty { box.text(14, 6, 330, 42, "点下方「选择服务」，关注当前用户的登录任务", 12.5, .regular, Palette.muted) }
+        let box = card(Page.header, bottom - Page.header)
+        if jobs.isEmpty {
+            box.text(pad, 8, right - pad, 50, "点下方「选择服务」，关注当前用户的登录任务", 14, .regular, Palette.muted)
+        }
         for (i, job) in jobs.enumerated() {
-            let y = 7 + CGFloat(i) * 42
+            let y = 8 + CGFloat(i) * 50
             if i > 0 { box.rule(y) }
-            let label = box.text(14, y, 194, 42, job, 12.5, .medium)
+            let label = box.text(pad, y, 222, 50, job, 14, .medium)
             label.lineBreakMode = .byTruncatingMiddle
             label.toolTip = job
-            let value = box.text(211, y, 138, 42, "", 12, .medium, Palette.muted, .right)
+            let value = box.text(244, y, right - 244, 50, "", 14, .medium, Palette.muted, .right)
             bind { d in
                 let s = d.entries[job] ?? (d.loading ? "读取中…" : "未加载或无法读取")
                 value.show(s)
@@ -571,13 +647,13 @@ enum Page: String, CaseIterable {
                     s == "运行中" ? Palette.good : (s.contains("退出码") ? Palette.amber : Palette.muted)
             }
         }
-        view.text(17, bottom + 8, 355, 24, "仅显示状态，勾选或取消关注不会启停服务。", 11.5, .regular, Palette.muted)
-        view.text(17, bottom + 29, 355, 24, "最多关注 8 项。定时任务未运行可能是正常等待。", 11.5, .regular, Palette.muted)
-        let picker = view.button(12, bottom + 55, 106, 32, " 选择服务", "checklist") { [weak self] in
+        view.text(22, bottom + 10, width - 44, 26, "仅显示状态，勾选或取消关注不会启停服务。", 13.5, .regular, Palette.muted)
+        view.text(22, bottom + 35, width - 44, 26, "最多关注 8 项。定时任务未运行可能是正常等待。", 13.5, .regular, Palette.muted)
+        let picker = view.button(14, bottom + 69, 115, 36, " 选择服务", "checklist") { [weak self] in
             self?.chooseServices()
         }
-        let stamp = view.text(125, bottom + 58, 135, 27, "", 11, .regular, Palette.muted, .center)
-        let b = view.button(261, bottom + 55, 112, 32, " 刷新状态", "arrow.clockwise") { [weak self] in
+        let stamp = view.text(134, bottom + 69, 188, 36, "", 14, .regular, Palette.muted, .center)
+        let b = view.button(327, bottom + 69, 115, 36, " 刷新状态", "arrow.clockwise") { [weak self] in
             self?.readServices()
         }
         bind { d in

@@ -19,7 +19,8 @@ import AppKit
         self?.apply()
     }
     lazy var dashboard = Dashboard(activity)
-    lazy var panel = HubPanel(size: NSSize(width: 388, height: Page.home.height))
+    lazy var panel = HubPanel(size: NSSize(width: Page.width, height: Page.home.height))
+    private let viewport = NSScrollView()
     private var mini: MiniWindow?
     private var bar: NSStatusItem?
     private var columns: [Column]?
@@ -71,7 +72,12 @@ import AppKit
             if self.mini != nil { self.mini?.update(self.dashboard.sys, self.activity) }
         }
         panel.dismissed = { [weak self] in self?.dismiss() }
-        panel.contentViewController = dashboard
+        viewport.frame = panel.contentView?.bounds ?? .zero
+        viewport.drawsBackground = false
+        viewport.scrollerStyle = .overlay
+        viewport.autohidesScrollers = true
+        viewport.documentView = dashboard.view
+        panel.contentView = viewport
         if let v = dashboard.view as? Surface { v.corner = 21 }
         dashboard.home()
         #if CHECKS
@@ -242,7 +248,7 @@ import AppKit
             } else if let f, screen.frame.contains(f.origin) {
                 lastLeft = f.midX
             } else {
-                lastLeft = screen.visibleFrame.maxX - 208
+                lastLeft = screen.visibleFrame.maxX - Page.width / 2 - 14
             }
             lastTop = screen.visibleFrame.maxY - 5
         }
@@ -259,9 +265,17 @@ import AppKit
             }
         }
     }
+    // Preserve legibility and access to the bottom controls on short screens.
+    func fitPanel(in frame: NSRect) -> NSSize {
+        let preferred = dashboard.preferredContentSize
+        let height = min(preferred.height, frame.height - 10)
+        viewport.hasVerticalScroller = height < preferred.height
+        dashboard.view.scroll(.zero)
+        return NSSize(width: preferred.width, height: height)
+    }
     private func position() {
         guard let f = (panelScreen ?? NSScreen.main)?.visibleFrame else { return }
-        let size = dashboard.preferredContentSize
+        let size = fitPanel(in: f)
         let x = min(f.maxX - size.width - 6, max(f.minX + 6, (lastLeft ?? f.midX) - size.width / 2))
         let y = max(f.minY + 4, min(f.maxY - 5, lastTop ?? f.maxY - 5) - size.height)
         panel.setFrame(NSRect(origin: NSPoint(x: x.rounded(), y: y.rounded()), size: size), display: true)

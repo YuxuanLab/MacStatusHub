@@ -2,7 +2,8 @@ import AgentSpeedCore
 import AppKit
 
 @MainActor enum Palette {
-    static let blue = NSColor.systemBlue
+    static let paper = pick(0xFFFFFF, 0x1C2029)
+    static let ink = pick(0x182337, 0xEFF3FC)
     static let subtle = NSColor.secondaryLabelColor
     static func pick(_ light: UInt32, _ dark: UInt32) -> NSColor {
         NSColor(name: nil) { appearance in
@@ -12,17 +13,18 @@ import AppKit
                 blue: CGFloat(x & 255) / 255, alpha: 1)
         }
     }
-    static let bg = pick(0xEFF1F5, 0x24262C)
-    static let card = pick(0xFFFFFF, 0x34363E)
+    static let bg = pick(0xF0F3F7, 0x141A24)
+    static let card = pick(0xFFFFFF, 0x232A37)
     static let good = pick(0x087654, 0x63DDB1)
-    static let muted = pick(0x626A7A, 0xB7BFCD)
+    static let muted = pick(0x59677B, 0xB5C1D4)
     static let amber = pick(0xA85D00, 0xFFC568)
-    static let line = pick(0xE4E7EF, 0x464950)
-    static let accent = pick(0x0868CF, 0x77B9FF)
+    static let line = pick(0xDDE4ED, 0x37424F)
+    static let accent = pick(0x1664C9, 0x86BCFF)
+    static let violet = pick(0x7042C6, 0xC4ABFF)
     static func color(_ kind: SourceKind) -> NSColor {
         switch kind {
         case .codex: return accent
-        case .antigravity: return .systemPurple
+        case .antigravity: return violet
         case .deepseek: return good
         default: return muted
         }
@@ -85,10 +87,11 @@ import AppKit
         setButtonType(.momentaryChange)
         if let symbol {
             image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(
-                .init(pointSize: 13, weight: .medium))
+                .init(pointSize: frame.height >= 30 ? 15 : 13, weight: .medium))
             imagePosition = text.isEmpty ? .imageOnly : .imageLeading
+            imageHugsTitle = true
         }
-        font = .systemFont(ofSize: 12, weight: .medium)
+        font = .systemFont(ofSize: 14, weight: .medium)
         contentTintColor = color
         toolTip = help
         target = self
@@ -119,7 +122,8 @@ import AppKit
     override func draw(_ dirtyRect: NSRect) {
         if over || isHighlighted {
             ink.withAlphaComponent(isHighlighted ? 0.15 : 0.075).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+            let radius: CGFloat = bounds.height > 100 ? 17 : 7
+            NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
         }
         super.draw(dirtyRect)
     }
@@ -172,7 +176,7 @@ import AppKit
                 if let prev, time.timeIntervalSince(prev) < 5 { path.line(to: pt) } else { path.move(to: pt) }
                 prev = time
             }
-            (isCPU ? Palette.accent : Palette.good).setStroke()
+            (isCPU ? Palette.good : Palette.accent).setStroke()
             path.stroke()
         }
     }
@@ -180,7 +184,7 @@ import AppKit
 @MainActor extension NSView {
     @discardableResult func text(
         _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat, _ value: String,
-        _ size: CGFloat = 13, _ weight: NSFont.Weight = .regular, _ color: NSColor = .labelColor,
+        _ size: CGFloat = 15, _ weight: NSFont.Weight = .regular, _ color: NSColor = .labelColor,
         _ alignment: NSTextAlignment = .left, mono: Bool = false
     ) -> NSTextField {
         let label = NSTextField(labelWithString: value)
@@ -193,13 +197,16 @@ import AppKit
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         label.cell?.usesSingleLineMode = true
-        let natural = ceil(label.font!.ascender - label.font!.descender + label.font!.leading) + 3
-        label.frame = NSRect(x: x, y: y + floor((height - natural) / 2), width: width, height: natural)
+        // Center the native single-line control, including its baseline and Chinese fallback font.
+        // Compensate for NSTextField's two-point inset on the aligned edge.
+        let natural = ceil(label.intrinsicContentSize.height)
+        label.frame = NSRect(
+            x: x - 2, y: y + round((height - natural) / 2), width: width + 4, height: natural)
         addSubview(label)
         return label
     }
-    func rule(_ y: CGFloat, _ pad: CGFloat = 14) {
-        addSubview(Surface(NSRect(x: pad, y: y, width: bounds.width - 2 * pad, height: 1), Palette.line))
+    func rule(_ y: CGFloat, _ pad: CGFloat = 16) {
+        addSubview(Surface(NSRect(x: pad, y: y, width: bounds.width - 2 * pad, height: 0.5), Palette.line))
     }
     @discardableResult func button(
         _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ caption: String,

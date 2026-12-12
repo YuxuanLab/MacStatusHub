@@ -1,74 +1,179 @@
 import AgentSpeedCore
 import AppKit
 
+// Each row keeps its label anchored on the left and its reading on the right.
+// A change in the number of digits must not move the next metric.
 struct Column: Equatable {
-    var top: String
-    var bottom: String
-    var width: CGFloat
-    init(_ top: String, _ bottom: String, _ width: CGFloat) {
+    enum Role { case network, cpu, memory, ai }
+    let role: Role
+    let top: String
+    let bottom: String
+    let width: CGFloat
+    init(_ role: Role, _ top: String, _ bottom: String, _ width: CGFloat) {
+        self.role = role
         self.top = top
         self.bottom = bottom
         self.width = width
     }
+    func parts(_ index: Int) -> (label: String, reading: String) {
+        let text = index == 0 ? top : bottom
+        if text.isEmpty || role == .memory { return ("", text) }
+        if role == .network { return ("", String(text.dropFirst(2))) }
+        if role == .cpu { return ("", index == 0 ? String(text.dropFirst(4)) : text) }
+        if index == 0 { return ("", String(text.dropFirst(3))) }
+        // Quota names may contain the period, e.g. "AG 5h" or "AG 周".
+        let cut = text.lastIndex(of: " ")
+        guard let cut else { return ("", text) }
+        return (String(text[..<cut]), String(text[text.index(after: cut)...]))
+    }
 }
 
 @MainActor enum MenuGraphic {
+    static let height: CGFloat = 22
+    static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+    static let captionFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
     static func columns(_ m: Computer, _ activity: Activity) -> [Column] {
         if Pref.compact.value { return [] }
         var a = [Column]()
         if Pref.network.value {
-            a.append(Column("↑ " + Format.rate(m.up, mini: true), "↓ " + Format.rate(m.down, mini: true), 48))
+            a.append(
+                Column(
+                    .network, "↑ " + Format.rate(m.up, mini: true), "↓ " + Format.rate(m.down, mini: true), 53
+                ))
         }
         if Pref.processor.value {
             a.append(
                 Column(
-                    "CPU " + (m.busy.map { "\($0)%" } ?? "—"),
-                    m.cooling.cpuC.isFinite ? "\(Int(m.cooling.cpuC.rounded()))°C" : m.thermalText, 51))
+                    .cpu, "CPU " + (m.busy.map { "\($0)%" } ?? "—"),
+                    m.cooling.cpuC.isFinite ? "\(Int(m.cooling.cpuC.rounded()))°C" : m.thermalText, 64))
         }
-        if Pref.ram.value { a.append(Column("内存", m.ramPercent, 37)) }
+        if Pref.ram.value { a.append(Column(.memory, "内存", m.ramPercent, 60)) }
         if activity.enabled {
             let quota = activity.menuQuotaText
             let top = Pref.aiBar.value ? "AI " + activity.compact : ""
             if !top.isEmpty || !quota.isEmpty {
-                a.append(Column(top, quota, 77))
+                a.append(Column(.ai, top, quota, quota.hasPrefix("Codex 5h") ? 126 : 109))
             }
         }
         return a
     }
+
+    struct Run {
+        let text: String
+        let font: NSFont
+        let x: CGFloat
+        let width: CGFloat
+    }
+    static func runs(_ col: Column, _ index: Int) -> [Run] {
+        let (key, value) = col.parts(index)
+        if value.isEmpty { return [] }
+        let isCaption =
+            (col.role == .memory && index == 0) || (col.role == .ai && index == 0 && !value.hasSuffix("t/s"))
+        let font = isCaption ? captionFont : numberFont
+        func length(_ s: String, _ f: NSFont) -> CGFloat {
+            (s as NSString).size(withAttributes: [.font: f]).width
+        }
+        let valueWidth = length(value, font)
+        if col.role == .ai && index == 1 {
+            let left = length(key, captionFont)
+            let amount = length(value, numberFont)
+            let x = floor(col.width - 24 - left - 3 - amount) / 2 + 23
+            return [
+                Run(text: key, font: captionFont, x: x, width: left),
+                Run(text: value, font: numberFont, x: ceil(2 * (x + left + 3)) / 2, width: amount),
+            ]
+        }
+        let origin: CGFloat
+        switch col.role {
+        case .network: origin = 11.5 + (col.width - 14 - valueWidth) / 2
+        case .cpu: origin = 24 + (col.width - 27 - valueWidth) / 2
+        case .memory: origin = 20 + (col.width - 23 - valueWidth) / 2
+        case .ai: origin = 23 + (col.width - 24 - valueWidth) / 2
+        }
+        return [Run(text: value, font: font, x: floor(origin * 2) / 2, width: valueWidth)]
+    }
+    private static let chip = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 16, weight: .medium))
+    private static func mark(_ col: Column, at x: CGFloat) {
+        NSColor.black.setStroke()
+        switch col.role {
+        case .network:
+            for direction: CGFloat in [-1, 1] {
+                let mid = 11 + 5.5 * direction
+                let tip = mid + 3.6 * direction
+                let arrow = NSBezierPath()
+                arrow.lineWidth = 1.45
+                arrow.lineJoinStyle = .round
+                arrow.lineCapStyle = .round
+                arrow.move(to: NSPoint(x: x + 5, y: mid - 3.6 * direction))
+                arrow.line(to: NSPoint(x: x + 5, y: tip))
+                arrow.move(to: NSPoint(x: x + 2.3, y: tip - 2.75 * direction))
+                arrow.line(to: NSPoint(x: x + 5, y: tip))
+                arrow.line(to: NSPoint(x: x + 7.7, y: tip - 2.75 * direction))
+                arrow.stroke()
+            }
+        case .cpu:
+            chip?.draw(
+                in: NSRect(x: x + 4, y: 2, width: 18, height: 18), from: .zero,
+                operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        case .memory:
+            let center = NSPoint(x: x + 11, y: 11)
+            let track = NSBezierPath(ovalIn: NSRect(x: x + 4, y: 4, width: 14, height: 14))
+            track.lineWidth = 2.6
+            NSColor.black.withAlphaComponent(0.24).setStroke()
+            track.stroke()
+            if let n = Int(col.bottom.dropLast()), n > 0 {
+                let arc = NSBezierPath()
+                arc.lineWidth = 2.6
+                arc.lineCapStyle = .round
+                arc.appendArc(
+                    withCenter: center, radius: 7, startAngle: -90, endAngle: -90 + 3.6 * CGFloat(n),
+                    clockwise: false)
+                NSColor.black.setStroke()
+                if n >= 100 { track.stroke() } else { arc.stroke() }
+            }
+        case .ai:
+            let signal = NSBezierPath()
+            signal.lineWidth = 1.8
+            signal.lineCapStyle = .round
+            for (i, h) in [3.0, 9, 15, 6.5, 11, 3].enumerated() {
+                let dx = x + 5 + CGFloat(i) * 3
+                signal.move(to: NSPoint(x: dx, y: 11 - h / 2))
+                signal.line(to: NSPoint(x: dx, y: 11 + h / 2))
+            }
+            signal.stroke()
+        }
+    }
+
     static func image(_ values: [Column]) -> NSImage? {
         if values.isEmpty {
             return NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "状态中心")
         }
         let w = values.reduce(0) { $0 + $1.width }
-        let image = NSImage(size: NSSize(width: w, height: 22), flipped: true) { rect in
-            let para = NSMutableParagraphStyle()
-            para.alignment = .center
-            para.lineBreakMode = .byClipping
+        let image = NSImage(size: NSSize(width: w, height: height), flipped: true) { _ in
             var x: CGFloat = 0
             for col in values {
-                if x > 0 {
-                    NSColor.black.withAlphaComponent(0.2).setFill()
-                    NSRect(x: x, y: 4, width: 0.5, height: 14).fill()
-                }
-                for (r, text) in [col.top, col.bottom].enumerated() {
-                    var s: CGFloat = 9.8
-                    var font = NSFont.monospacedDigitSystemFont(
-                        ofSize: s, weight: r == 0 ? .semibold : .medium)
-                    while (text as NSString).size(withAttributes: [.font: font]).width > col.width - 3
-                        && s > 8.0
-                    {
-                        s -= 0.25
-                        font = NSFont.monospacedDigitSystemFont(ofSize: s, weight: .medium)
+                mark(col, at: x)
+                for row in 0...1 {
+                    let single = col.top.isEmpty || col.bottom.isEmpty
+                    let baseline: CGFloat = single ? 16 : (row == 0 ? 10.5 : 21.5)
+                    let parts = runs(col, row)
+                    for (i, run) in parts.enumerated() {
+                        // Keep unusually large readings within the column without shrinking the type.
+                        let start = i == 1 ? max(run.x, parts[0].x + parts[0].width + 1.5) : run.x
+                        let y = baseline - ceil(run.font.ascender)
+                        let attrs: [NSAttributedString.Key: Any] = [
+                            .font: run.font, .foregroundColor: NSColor.black,
+                        ]
+                        if start + run.width <= col.width {
+                            (run.text as NSString).draw(
+                                at: NSPoint(x: x + start, y: y), withAttributes: attrs)
+                        } else {
+                            (run.text as NSString).draw(
+                                in: NSRect(x: x + start, y: y, width: col.width - start - 2, height: 16),
+                                withAttributes: attrs)
+                        }
                     }
-                    let attrs: [NSAttributedString.Key: Any] = [
-                        .font: font, .foregroundColor: NSColor.black, .paragraphStyle: para,
-                    ]
-                    let h = (text as NSString).size(withAttributes: attrs).height
-                    let y =
-                        (col.top.isEmpty || col.bottom.isEmpty)
-                        ? (22 - h) / 2 : CGFloat(r) * 10.5 + (11.5 - h) / 2
-                    (text as NSString).draw(
-                        in: NSRect(x: x, y: y, width: col.width, height: h + 1), withAttributes: attrs)
                 }
                 x += col.width
             }
@@ -78,7 +183,7 @@ struct Column: Equatable {
         let size = image.size
         guard
             let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil, pixelsWide: Int(w) * 2, pixelsHigh: 44, bitsPerSample: 8,
+                bitmapDataPlanes: nil, pixelsWide: Int(w) * 2, pixelsHigh: Int(height) * 2, bitsPerSample: 8,
                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                 bytesPerRow: 0, bitsPerPixel: 0)
         else {

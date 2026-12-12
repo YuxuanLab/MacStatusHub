@@ -12,10 +12,10 @@
 
 脚本使用当前的 macOS SDK，支持通过 `SDKROOT` 指定已安装的 SDK 路径。编译缓存保存在 `.build`。编译器、SDK 或依赖变化时会重新生成。不要同时运行几个构建脚本，因为它们使用相同的中间文件。
 
-- `Sources/Main.swift`、`Dashboard.swift`、`Menu.swift` 和 `Widgets.swift` 管理 AppKit 界面。
+- `Sources/Main.swift`、`Dashboard.swift`、`Menu.swift`、`Widgets.swift`、`Instruments.swift` 和 `DailyUsage.swift` 管理 AppKit 界面。
 - `Sampler.swift`、`System.c` 和 `Cooling.c` 处理系统读数。传感器操作仅限读取。面板收起后降低采样频率。
 - `Activity.swift` 和 `Quota.swift` 处理本地用量和可选额度查询。`LocalServices.swift` 只按已选择的服务标签筛选状态。
-- `Tests/Review.swift` 用模拟数据生成文档预览。仅将审核过的菜单栏、浅色和深色总览复制到 `docs`。实际使用的照片或桌面截图请勿提交。
+- `Tests/Review.swift` 用模拟数据生成文档预览。仅将审核过的菜单栏、浅色和深色总览、今日用量的模拟图复制到 `docs`。实际使用的照片或桌面截图请勿提交。
 
 改动后请添加覆盖相应场景的测试。可用 `swift format lint --configuration .swift-format Sources/*.swift Tests/*.swift scripts/icon.swift` 检查本项目的 Swift 风格，避免批量改动上游源文件。
 
