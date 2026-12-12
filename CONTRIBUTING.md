@@ -19,6 +19,18 @@
 
 改动后请添加覆盖相应场景的测试。可用 `swift format lint --configuration .swift-format Sources/*.swift Tests/*.swift scripts/icon.swift` 检查本项目的 Swift 风格，避免批量改动上游源文件。
 
+## 制作发布用的磁盘映像
+
+只有制作 DMG 时需要额外的打包工具。使用已验证的公开版应用，在 Mac 上运行以下命令。工具安装到本项目的临时虚拟环境内。
+
+```sh
+python3 -m venv .build/dmg-tools
+.build/dmg-tools/bin/python -m pip install dmgbuild==2.0.0
+PATH="$PWD/.build/dmg-tools/bin:$PATH" ./scripts/package-dmg.sh
+```
+
+脚本检查应用标识、架构、版本及本地签名，然后生成磁盘映像和 SHA-256 文件，输出至 `dist`。脚本不负责 Apple 公证或上传。发布前请从打包结果中复制一份应用，复核签名、首次启动和文件清单，并确认不含开发机的个人数据。
+
 ## 依赖和测试样例
 
 上游版本固定为 [zoefix/agent-speed 1.11.0](https://github.com/zoefix/agent-speed/tree/468829372fa2adaccbda2cc1133d4a228fe0b213)。构建时直接使用仓库所含源码，不会下载或执行远程安装脚本。

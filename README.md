@@ -2,6 +2,10 @@
 
 在 Mac 菜单栏看网速、CPU、温度和内存。写代码时，还可以看几个 AI 工具合计每秒输出多少 token，点开查看各自的速度与额度。
 
+**[下载 Mac 安装包 · v0.1.3（DMG）](https://github.com/YuxuanLab/MacStatusHub/releases/download/v0.1.3/MacStatusHub-0.1.3-arm64.dmg)**　·　[更新说明与 SHA-256 校验值](https://github.com/YuxuanLab/MacStatusHub/releases/tag/v0.1.3)
+
+适用于 Apple 芯片（M 系列）和 macOS 14 或更新版本。无需编译，暂不支持 Intel Mac。此版本使用本地临时签名，尚未进行 Apple 公证，首次打开时 macOS 可能会拦截。
+
 Native macOS menu bar monitor for Apple silicon. Built with Swift and AppKit. Local AI usage is opt-in. The interface is in Simplified Chinese.
 
 <p align="center">
@@ -14,18 +18,13 @@ Native macOS menu bar monitor for Apple silicon. Built with Swift and AppKit. Lo
 
 上图通过原生界面和模拟数据生成，演示了开启 AI 监控后的效果。
 
-## 快速开始
+## 安装与首次打开
 
-需要 Apple 芯片的 Mac、macOS 14 或更新版本，以及含 Swift 6 的 Xcode 或 Command Line Tools。项目内包含依赖源码，构建脚本无需联网。没有开发工具时，可先运行 `xcode-select --install` 并完成系统安装。
+1. 下载上方的 `.dmg` 文件，双击打开。将左侧的「状态中心」拖到右侧的「应用程序」文件夹。
+2. 复制完成后推出磁盘映像，从「应用程序」打开「状态中心」。应用常驻屏幕顶部的菜单栏，程序坞里不会出现图标。
+3. 如果 macOS 提示无法验证开发者，请先核对下载来源和校验值。仅在确认可信时，按 [Apple 官方说明](https://support.apple.com/zh-cn/102445) 操作，在尝试打开后前往「系统设置」→「隐私与安全性」，为该应用选择「仍要打开」。如果提示应用已损坏或会损害电脑，请停止安装。
 
-下载或克隆源码，进入包含此文件的目录，运行以下命令。
-
-```sh
-./scripts/build.sh
-open "dist/状态中心.app"
-```
-
-首次编译需要几分钟。应用使用本地临时签名，未经过 Apple 公证。需要长期使用时，可自行将构建出的应用移到应用程序文件夹。无需管理员权限、独立后台服务或登录项。
+## 使用方法
 
 1. **看系统状态**　菜单栏上方显示上传（↑），下方显示下载（↓）。点开后左边是上传，右边是下载，还能看到风扇转速和已用内存。再点顶部系统卡片，查看近一分钟趋势、压缩与交换内存，以及当前用户下资源占用靠前的三个应用。
 2. **看 AI 速度**　在「显示偏好」打开「读取本机 AI 会话用量」。首次启动默认关闭。汇总速度包含所有正在输出的来源，点「全部来源」看分项，点「今日用量」看本地自然日累计。
@@ -46,6 +45,17 @@ open "dist/状态中心.app"
 | DeepSeek 与 Grok Build | 读取 DSH、可选的 DeepSeek API 用量回执和 Grok Build 的本机会话。API 回执完成后才能计入。 |
 
 `≈` 表示估算值。没有本地用量记录的云端任务、部分临时任务或不兼容的记录格式可能没有速度。额度是服务商的使用窗口，无法推算现金余额。应用不控制风扇，不清理内存，不修改其他应用的启动项。
+
+## 从源码构建（可选）
+
+普通用户可以直接使用上方安装包。开发者需使用包含 Swift 6 的 Xcode 或 Command Line Tools。仓库包含应用依赖源码，构建应用时无需额外下载依赖。
+
+在仓库根目录运行以下命令。
+
+```sh
+./scripts/build.sh
+open "dist/状态中心.app"
+```
 
 ## 开发与验证
 

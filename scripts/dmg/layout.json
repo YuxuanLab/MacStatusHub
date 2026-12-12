@@ -1,0 +1,16 @@
+{
+  "title": "Mac Status Hub",
+  "format": "ULMO",
+  "filesystem": "HFS+",
+  "background": ".build/installer/install.png",
+  "window": {
+    "position": { "x": 240, "y": 160 },
+    "size": { "width": 600, "height": 360 }
+  },
+  "icon-size": 106,
+  "text-size": 13,
+  "contents": [
+    { "x": 145, "y": 172, "type": "file", "path": "dist/状态中心.app" },
+    { "x": 455, "y": 172, "type": "link", "path": "/Applications", "name": "Applications" }
+  ]
+}
