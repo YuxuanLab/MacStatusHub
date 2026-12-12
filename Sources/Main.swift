@@ -169,7 +169,7 @@ import AppKit
             let cpu = sys.busy.map { "\($0)%" } ?? "—"
             let q = activity.menuQuotaText
             let tip =
-                "状态中心　CPU \(cpu) · \(sys.temperature)\n内存已用 \(sys.ramPercent)，\(sys.ramAmount) · 压力\(sys.pressure)　↓ \(Format.rate(sys.down)) ↑ \(Format.rate(sys.up))\nAI \(activity.compact) · \(q)"
+                "状态中心　CPU \(cpu) · \(sys.temperature)\n内存已用 \(sys.ramPercent)，\(sys.ramAmount) · 压力\(sys.pressure)　↑ \(Format.rate(sys.up)) ↓ \(Format.rate(sys.down))\nAI \(activity.compact) · \(q)"
             if tip != lastTip {
                 button.setAccessibilityValue(tip)
                 lastTip = tip

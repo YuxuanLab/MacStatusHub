@@ -183,8 +183,8 @@ enum Page: String, CaseIterable {
         }
         s.rule(92)
         s.text(14, 96, 80, 25, "整机网速", 12, .regular, Palette.muted)
-        let down = s.text(89, 96, 121, 25, "", 12.5, .medium, Palette.accent, .right, mono: true)
-        let up = s.text(216, 96, 133, 25, "", 12.5, .medium, Palette.good, .right, mono: true)
+        let up = s.text(89, 96, 121, 25, "", 12.5, .medium, Palette.good, .right, mono: true)
+        let down = s.text(216, 96, 133, 25, "", 12.5, .medium, Palette.accent, .right, mono: true)
         s.text(14, 119, 79, 25, "风扇转速", 12, .regular, Palette.muted)
         let fan = s.text(93, 119, 124, 25, "", 13, .medium, .labelColor, .left, mono: true)
         if route == .home {
@@ -225,8 +225,8 @@ enum Page: String, CaseIterable {
                 memory.setAccessibilityLabel("已用内存")
                 memory.setAccessibilityValue(m.ramPercent + detail)
             }
-            down.show("↓  " + Format.rate(m.down))
             up.show("↑  " + Format.rate(m.up))
+            down.show("↓  " + Format.rate(m.down))
             fan.show(m.fan)
         }
     }

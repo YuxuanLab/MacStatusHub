@@ -97,6 +97,16 @@ import AppKit
         precondition(!activity.monitor.isRunning && !activity.refreshing && !activity.agyBusy)
         let columns = MenuGraphic.columns(hw, activity)
         precondition(columns.count == 4 && columns.last?.bottom == "Codex 余76%")
+        // Different directions and magnitudes catch a label-only or counter-only swap.
+        precondition(columns.first?.top == "↑ 350K" && columns.first?.bottom == "↓ 2.3M")
+        for page in [Page.home, Page.mac] {
+            dashboard.render(page)
+            let fields = view.subviews.flatMap { $0.subviews }.compactMap { $0 as? NSTextField }
+            let upload = fields.first { $0.stringValue == "↑  350 KB/s" }!
+            let download = fields.first { $0.stringValue == "↓  2.3 MB/s" }!
+            precondition(upload.frame.maxX <= download.frame.minX)
+        }
+        print("Upload first: menu, overview and Mac detail passed.")
         let image = MenuGraphic.image(columns)!
         let menu = NSImage(size: image.size, flipped: false) { rect in
             NSColor.white.setFill()

@@ -17,7 +17,7 @@ struct Column: Equatable {
         if Pref.compact.value { return [] }
         var a = [Column]()
         if Pref.network.value {
-            a.append(Column("↓ " + Format.rate(m.down, mini: true), "↑ " + Format.rate(m.up, mini: true), 48))
+            a.append(Column("↑ " + Format.rate(m.up, mini: true), "↓ " + Format.rate(m.down, mini: true), 48))
         }
         if Pref.processor.value {
             a.append(

@@ -4,7 +4,7 @@ enum Pref: String, CaseIterable {
     case network, processor, ram, aiBar, watch, autoAgy, floating, compact
     var title: String {
         switch self {
-        case .network: return "下载与上传速度"
+        case .network: return "上传与下载速度"
         case .processor: return "CPU 占用与温度"
         case .ram: return "已用内存百分比"
         case .aiBar: return "AI 总输出速度"
