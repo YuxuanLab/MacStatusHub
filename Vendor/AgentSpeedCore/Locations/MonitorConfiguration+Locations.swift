@@ -97,8 +97,9 @@ extension MonitorConfiguration {
     /// Every resolved root of every family, and whether it is read: never an Antigravity `*-backup` store, and never an
     /// omp root that is a Pi root or lies inside one, which holds Pi's files (METRICS 4.7), also while Pi is off.
     func allRoots() -> [(family: TranscriptFamily, path: String, readable: Bool)] {
-        let pi = resolvedRoots(for: .pi)
-        return TranscriptFamily.allCases.flatMap { family in
+        // Resolve only monitored families. The overlap check for omp still needs the Pi roots.
+        let pi = reads(.pi) || reads(.omp) ? resolvedRoots(for: .pi) : []
+        return TranscriptFamily.allCases.filter { reads($0) }.flatMap { family in
             (family == .pi ? pi : resolvedRoots(for: family)).map { root in
                 (family, root, Self.isReadable(root: root, family: family, piRoots: pi))
             }
@@ -247,7 +248,7 @@ extension MonitorConfiguration {
     /// True when switching between the two configurations requires reading the transcripts again: when what is read
     /// differs, not merely how the lists say it (a user location equal to the only automatic root reads the same).
     func requiresRescan(comparedTo other: MonitorConfiguration) -> Bool {
-        enabledSources != other.enabledSources
+        enabledSources != other.enabledSources || collectsToolMetrics != other.collectsToolMetrics
             || TranscriptFamily.allCases.contains { resolvedRoots(for: $0) != other.resolvedRoots(for: $0) }
             || resolvedGeminiSettings != other.resolvedGeminiSettings
             || resolvedOpencodeRoots != other.resolvedOpencodeRoots

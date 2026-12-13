@@ -214,6 +214,16 @@ struct TranscriptParser: Sendable {
         }
     }
 
+    var codexPosition: CodexPosition? { codex?.position }
+
+    mutating func restoreCodex(_ position: CodexPosition, read: (Int64) -> CodexLine?) -> Bool {
+        codex?.restore(position, read: read) ?? false
+    }
+
+    mutating func consumeCodex(_ bytes: UnsafeRawBufferPointer, offset: Int64, deduper: inout Deduper, emit: (ResponseUpsert) -> Void) {
+        codex?.consumeAt(offset, bytes: bytes, deduper: &deduper, emit: emit)
+    }
+
     var state: AgentState {
         codex?.state ?? claude?.state ?? dsh?.state ?? gemini?.state ?? omp?.state ?? workbuddy?.state ?? kimi?.state ?? grokBuild?.state ?? pi?.state ?? droid?.state ?? commandCode?.state ?? antigravity!.state
     }
@@ -299,12 +309,13 @@ struct TranscriptParser: Sendable {
     mutating func consume(
         rawLine bytes: UnsafeRawBufferPointer,
         offset: Int64 = 0,
+        includeTools: Bool = true,
         deduper: inout Deduper,
         emit: (ResponseUpsert) -> Void,
         onToolResult: (ToolCompletion) -> Void = { _ in }
     ) {
         guard let line = decode(bytes, offset: offset) else { return }
-        let tools = ToolEventExtractor.reads(family) ? ToolEventExtractor.events(family, bytes) : []
+        let tools = includeTools && ToolEventExtractor.reads(family) ? ToolEventExtractor.events(family, bytes) : []
         consume(line, tools: tools, deduper: &deduper, emit: emit)
         drainToolCompletions(onToolResult)
     }

@@ -102,6 +102,7 @@ struct ZstdFrameTailer: Sendable {
             result.bytesRead += count
             drainFrames(decoder: &decoder, onMalformed: onMalformed, onLine: onLine)
         }
+        if lines.oversizedLines > 0 { result.oversized = true }
         return result
     }
 

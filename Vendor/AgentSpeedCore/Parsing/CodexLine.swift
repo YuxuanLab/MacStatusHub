@@ -1,7 +1,7 @@
 import Foundation
 
 /// Raw Codex usage object (`usage`, `total_token_usage`, `last_token_usage`).
-struct CodexRawUsage: Equatable, Sendable {
+struct CodexRawUsage: Equatable, Sendable, Codable {
     var input = 0
     var cached = 0
     var cacheWrite = 0

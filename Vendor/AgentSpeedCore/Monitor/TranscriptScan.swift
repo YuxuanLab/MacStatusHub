@@ -24,8 +24,54 @@ public struct TodayScanReport: Sendable {
     public var codexQuota: QuotaSnapshot?
 }
 
+/// Minimal retention for the menu app's one-shot local usage report. Streaming updates
+/// replace earlier values for their key before the caller assigns responses to calendar days.
+final class UsageLedger {
+    struct Entry {
+        let source: SourceKind
+        let endMs: Int64
+        let usage: TokenUsage
+        let requests: Int
+        let final: Bool
+    }
+    private(set) var entries: [String: Entry] = [:]
+    var restored: [UsageDay] = []
+    func update(_ record: ResponseRecord) {
+        entries[record.key] = Entry(source: record.source, endMs: record.endMs,
+                                    usage: record.usage, requests: record.requestCount, final: record.isFinal)
+    }
+}
+
 /// One-shot seeding without watching, used by diagnostics such as the probe.
 public enum TranscriptScan {
+    /// Local usage only. Same discovery, startup order, parsers and de-duplication as today().
+    /// Skips the speed engine and its per-second buckets. Only counters leave the scan.
+    /// The summary flags incomplete input. The callback receives counters in no specific order.
+    public static func scanUsage(configuration: MonitorConfiguration, since start: Date, through now: Date,
+                                      visit: (SourceKind, Int64, TokenUsage, Int) -> Void) -> SeedSummary {
+        let first = Clock.milliseconds(start)
+        let last = Clock.milliseconds(now)
+        guard first <= last else {
+            var empty = SeedSummary()
+            empty.partialHistory = true
+            return empty
+        }
+        let ledger = UsageLedger()
+        let session = TranscriptSession(configuration: configuration, usageOnly: ledger, clock: { last })
+        var summary = session.seed(todayStartMs: first)
+        for row in ledger.entries.values where row.endMs >= first && row.endMs <= last {
+            if !row.final { summary.pendingUsage = true }
+            visit(row.source, row.endMs, row.usage, row.requests)
+        }
+        for row in ledger.restored where row.start >= first && row.start <= last {
+            visit(row.source, row.start, row.usage, row.totals.requests)
+        }
+        if session.unreadableFileCount > 0 || session.malformedLines > 0 || !session.unsupportedSources.isEmpty {
+            summary.partialHistory = true
+        }
+        return summary
+    }
+
     /// With `pricing`, the engine prices every response as the app does (METRICS 9.3, 9.7).
     public static func today(
         configuration: MonitorConfiguration = MonitorConfiguration(),
@@ -39,7 +85,10 @@ public enum TranscriptScan {
         let todayStartMs = Clock.milliseconds(calendar.startOfDay(for: now))
         // The startup time OpenBitFun's waiting records are judged at (METRICS 4.21): the evaluation time when given.
         let startupMs = perfNowMs ?? nowMs
-        let session = TranscriptSession(configuration: configuration, pricing: pricing, clock: { startupMs })
+        // A diagnostic replay promises individual responses, not cached daily aggregates.
+        var uncached = configuration
+        uncached.usageCacheDirectory = nil
+        let session = TranscriptSession(configuration: uncached, pricing: pricing, clock: { startupMs })
         let seed = session.seed(todayStartMs: todayStartMs)
         let responses = session.responses
             .filter { $0.endMs >= todayStartMs }

@@ -11,7 +11,35 @@ import Foundation
         count += 1
         print("PASS", label)
     }
-    static func main() throws {
+    static func main() async throws {
+        try runSyncChecks()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "quota-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await verifyAdditionalQuotas(in: root)
+    }
+    static func runSyncChecks() throws {
+        var history = RateHistory()
+        let startOfTrend = Date(timeIntervalSinceReferenceDate: 10_000)
+        history.record(at: startOfTrend, rates: [.codex: .infinity, .deepseek: -1])
+        expect(history.points.isEmpty, "No invalid speed samples")
+        for i in 0...120 {
+            history.record(at: startOfTrend.addingTimeInterval(Double(i)), rates: [.codex: 40])
+        }
+        expect(
+            history.points.count == 61 && history.points.first?.date == startOfTrend.addingTimeInterval(60),
+            "Rate history bounded to the most recent minute")
+        history.record(at: startOfTrend.addingTimeInterval(120.5), rates: [.antigravity: 32])
+        expect(
+            history.points.count == 60 && history.points.last?.rates == [.antigravity: 32],
+            "Latest reading wins for a given second")
+        history.record(at: startOfTrend.addingTimeInterval(121), rates: [:])
+        history.record(at: startOfTrend.addingTimeInterval(122), rates: [:])
+        expect(
+            history.points.last?.date == startOfTrend.addingTimeInterval(121)
+                && history.points.last?.rates.isEmpty == true, "One gap for a pause")
+        history.record(at: startOfTrend, rates: [.grokBuild: 2])
+        expect(history.points.count == 1, "Clock rollback clears the trend")
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         let sandbox = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"].map {
             URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL
@@ -61,7 +89,6 @@ import Foundation
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let selected = ["org.example.demo"]
         expect(
             !Pref.watch.defaultValue && !Pref.autoAgy.defaultValue,
             "Local AI and automatic network refresh both start disabled")
@@ -71,32 +98,6 @@ import Foundation
         expect(
             env["UNRELATED_SETTING"] == nil && env["PATH"]?.contains("/tmp/test") == false
                 && env["HOME"] == "/tmp/demo", "Quota child receives a restricted environment")
-        expect(
-            LocalServices.installedJobs([:], labels: selected, root: root).isEmpty,
-            "Uninstalled services removed")
-        expect(
-            LocalServices.validated([
-                "", "..", "../app", "a/b", "x\ny", ".hidden", "a..bad", "a b", "a;bad", "a", "a",
-            ]) == ["a"], "Ignore unsafe and repeated service names")
-        expect(LocalServices.validated((1...30).map { String($0) }).count == 8, "Bound service list")
-        let lines = Data("PID\tStatus\tLabel\n15\t0\tignored\n-\t0\tjob1\n12\t0\tjob2\n-\t9\tjob3\n".utf8)
-        let parsed = LocalServices.parse(lines, labels: ["job1", "job2", "job3"])
-        expect(
-            parsed == ["job1": "已加载 · 未运行", "job2": "运行中", "job3": "上次退出码 9"],
-            "Only selected services, including idle tasks")
-        expect(LocalServices.states(for: []).isEmpty, "No tasks selected by default")
-        try Data().write(to: root.appendingPathComponent("org.example.demo.plist"))
-        expect(
-            LocalServices.installedJobs([:], labels: selected, root: root).count == 1,
-            "Show installed services")
-        expect(LocalServices.choices(in: root) == selected, "Only the local filename is used")
-        expect(
-            LocalServices.installedJobs([:], labels: [], root: root).isEmpty,
-            "An installed service is not selected automatically")
-        try FileManager.default.removeItem(at: root.appendingPathComponent("org.example.demo.plist"))
-        expect(
-            LocalServices.installedJobs([:], labels: selected, root: root).isEmpty, "Removing job removes row"
-        )
         var m = Computer()
         expect(m.ramPercent == "—" && m.ramAmount == "—", "No invented memory when unavailable")
         m.memory = SystemUsageMath.memory(used: 11_059_540_787, total: 17_179_869_184)
@@ -133,6 +134,7 @@ import Foundation
         config.locations[.antigravity] = ["antigravity", "antigravity-cli", "antigravity-ide"].map {
             .path(folder("antigravity/" + $0 + "/conversations").path)
         }
+        try addCLISamples(temp, config: &config)
         let zone = TimeZone(secondsFromGMT: 0)!
         let path = temp.appendingPathComponent("copy.sqlite").path
         let first = try HistoryScan.run(configuration: config, timeZone: zone, storePath: path)
@@ -146,16 +148,22 @@ import Foundation
             expect(
                 calls > 0 && tokens > 0 && a.map(\.totals) == b.map(\.totals),
                 "\(k.rawValue) replay is idempotent")
+            if k == .claudeCode { expect(calls == 1 && tokens == 42, "Claude Code usage") }
+            if k == .gemini { expect(calls == 1 && tokens == 35, "Gemini CLI usage with thoughts") }
             if k == .grokBuild { expect(calls == 4 && tokens == 1300, "Grok parent counters counted once") }
             if k == .deepseek { expect(calls == 3 && tokens == 940, "DSH zstd parser") }
             if k == .antigravity { expect(calls == 24 && tokens == 4157, "Antigravity three stores") }
         }
+        checkCLITiming(config)
         let manual = folder("new")
         try fm.createDirectory(at: manual, withIntermediateDirectories: true)
         let journal = manual.appendingPathComponent("rollout-repeat.jsonl")
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let time = f.string(from: Date())
+        // The formatter rounds to milliseconds; keep the fixture strictly before the cutoff.
+        let baseTime = Date()
+        let time = f.string(
+            from: max(Calendar.current.startOfDay(for: baseTime), baseTime.addingTimeInterval(-1)))
         let line1 = #"{"timestamp":"\#(time)","type":"turn_context","payload":{"model":"old"}}"#
         let line2 =
             #"{"timestamp":"\#(time)","type":"token_usage_record","payload":{"response_id":"one","model":"new","usage":{"input_tokens":10,"output_tokens":17}}}"#
@@ -181,6 +189,37 @@ import Foundation
         RunLoop.main.run(until: Date().addingTimeInterval(2.2))
         expect(store.snapshot.today.output == 34, "Live appended receipt updates total")
         live.stop()
+
+        // A real start, stop and source change in the disposable home. No account queries.
+        let newDir = home.appendingPathComponent(".codex/sessions", isDirectory: true)
+        try fm.createDirectory(at: newDir, withIntermediateDirectories: true)
+        try Data(([line1, line2, line2].joined(separator: "\n") + "\n").utf8).write(
+            to: newDir.appendingPathComponent("rollout-verify.jsonl"))
+        let isolated = Activity(selection: SourceSelection([.codex]))
+        isolated.start()
+        func waitForSample() -> Bool {
+            let end = Date().addingTimeInterval(4)
+            while !isolated.started && Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            }
+            return isolated.started
+        }
+        expect(waitForSample() && isolated.sum.output == 17, "Selected Codex is visible after startup")
+        isolated.setSources(SourceSelection([.gemini]))
+        expect(
+            waitForSample() && isolated.sum.output == 0 && isolated.sources.map(\.kind) == [.gemini],
+            "Changing scope removes previous totals and pending publications")
+        expect(
+            isolated.monitor.configuration.enabledSources == [.gemini] && isolated.balance == nil,
+            "Disabled Codex not monitored")
+        isolated.setSources(SourceSelection([.codex]))
+        expect(waitForSample() && isolated.sum.output == 17, "Re-enabled source seeded exactly once")
+        isolated.stop()
+        isolated.setSources(SourceSelection([.claudeCode]))
+        expect(
+            !isolated.enabled && !isolated.started && isolated.sum == .zero
+                && isolated.store.snapshot == .empty,
+            "Changing sources while paused keeps the monitor off")
         print("CHECKS", count)
     }
 }

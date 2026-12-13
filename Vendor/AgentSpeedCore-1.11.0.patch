@@ -70,6 +70,22 @@ index 6bee14d..92f3cb8 100644
          var ends: [String: Int64] = [:]
          for record in responses.values {
              ends[record.agentId] = max(ends[record.agentId] ?? record.endMs, record.endMs)
+diff --git a/macos/Sources/AgentSpeedCore/GrokBuild/GrokBuildParser.swift b/macos/Sources/AgentSpeedCore/GrokBuild/GrokBuildParser.swift
+index 2beb077..671f85f 100644
+--- a/macos/Sources/AgentSpeedCore/GrokBuild/GrokBuildParser.swift
++++ b/macos/Sources/AgentSpeedCore/GrokBuild/GrokBuildParser.swift
+@@ -34,7 +34,10 @@ struct GrokBuildParser: Sendable {
+     static func stat(_ path: String) -> FileStat? {
+         guard var stat = FileStat.lstat(path), stat.isRegularFile else { return nil }
+         let summary = ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent("summary.json")
+-        if let metadata = FileStat.lstat(summary), metadata.isRegularFile { stat.modifiedNs = max(stat.modifiedNs, metadata.modifiedNs) }
++        if let metadata = FileStat.lstat(summary), metadata.isRegularFile {
++            stat.modifiedNs = max(stat.modifiedNs, metadata.modifiedNs)
++            stat.changedNs = max(stat.changedNs, metadata.changedNs)
++        }
+         return stat
+     }
+ 
 diff --git a/macos/Sources/AgentSpeedCore/History/HistoryAnalyzer.swift b/macos/Sources/AgentSpeedCore/History/HistoryAnalyzer.swift
 index f8dce9e..a7e5f59 100644
 --- a/macos/Sources/AgentSpeedCore/History/HistoryAnalyzer.swift
@@ -84,6 +100,256 @@ index f8dce9e..a7e5f59 100644
      /// The current price table (`PriceTable.identity`) of the last complete run; when it changes, files with unpriced
      /// responses are analysed again (METRICS 9.7).
      static let priceVersionKey = "priceTableVersion"
+diff --git a/macos/Sources/AgentSpeedCore/History/OrderedDecoder.swift b/macos/Sources/AgentSpeedCore/History/OrderedDecoder.swift
+index 53bb3ff..80be2d4 100644
+--- a/macos/Sources/AgentSpeedCore/History/OrderedDecoder.swift
++++ b/macos/Sources/AgentSpeedCore/History/OrderedDecoder.swift
+@@ -29,6 +29,7 @@ final class OrderedDecoder: @unchecked Sendable {
+ 
+     private let jobs: [Job]
+     private let maxFilesAhead: Int
++    private let includeTools: Bool
+     private let maxBytesAhead: Int64
+     private let condition = NSCondition()
+     private var nextToClaim = 0
+@@ -38,7 +39,8 @@ final class OrderedDecoder: @unchecked Sendable {
+     private var cancelled = false
+     private var runningWorkers = 0
+ 
+-    init(jobs: [Job], maxFilesAhead: Int = 256, maxBytesAhead: Int64 = 256 << 20) {
++    init(jobs: [Job], maxFilesAhead: Int = 256, maxBytesAhead: Int64 = 256 << 20, includeTools: Bool = true) {
++        self.includeTools = includeTools
+         self.jobs = jobs
+         self.maxFilesAhead = max(1, maxFilesAhead)
+         self.maxBytesAhead = max(1, maxBytesAhead)
+@@ -98,7 +100,7 @@ final class OrderedDecoder: @unchecked Sendable {
+         while let index = claim() {
+             let job = jobs[index]
+             var reader = job.reader ?? TranscriptReader(path: job.path, start: .beginning)
+-            let output = TranscriptDecoder.decode(job.family, reader: &reader, tools: true)
++            let output = TranscriptDecoder.decode(job.family, reader: &reader, tools: includeTools)
+             condition.lock()
+             if !cancelled {
+                 results[index] = Output(lines: output.lines, read: output.read, tools: output.tools, reader: reader)
+diff --git a/macos/Sources/AgentSpeedCore/IO/CompressedStreamReader.swift b/macos/Sources/AgentSpeedCore/IO/CompressedStreamReader.swift
+index 031a793..a82a3c6 100644
+--- a/macos/Sources/AgentSpeedCore/IO/CompressedStreamReader.swift
++++ b/macos/Sources/AgentSpeedCore/IO/CompressedStreamReader.swift
+@@ -23,6 +23,7 @@ struct CompressedStreamReader: Sendable {
+     mutating func read(
+         onReset: () -> Void,
+         onMalformed: () -> Void,
++        compactCodexStrings: Bool = false,
+         onLine: (UnsafeRawBufferPointer) -> Void
+     ) -> FileTailer.ReadResult {
+         var result = FileTailer.ReadResult()
+@@ -69,6 +70,7 @@ struct CompressedStreamReader: Sendable {
+         let output = UnsafeMutableRawBufferPointer.allocate(byteCount: outputSize, alignment: 16)
+         defer { output.deallocate() }
+         var lines = LineSplitter(maxLineBytes: maxLineBytes)
++        lines.compactCodexStrings = compactCodexStrings
+         var offset: Int64 = 0
+         var frameOpen = false
+         reading: while offset < stat.size {
+@@ -101,6 +103,7 @@ struct CompressedStreamReader: Sendable {
+         }
+         // The stream ended inside a frame: truncated.
+         if frameOpen, !result.failed { onMalformed() }
++        if lines.oversizedLines > 0 { result.oversized = true }
+         return result
+     }
+ }
+diff --git a/macos/Sources/AgentSpeedCore/IO/FileStat.swift b/macos/Sources/AgentSpeedCore/IO/FileStat.swift
+index 51add96..2ae18cf 100644
+--- a/macos/Sources/AgentSpeedCore/IO/FileStat.swift
++++ b/macos/Sources/AgentSpeedCore/IO/FileStat.swift
+@@ -12,6 +12,7 @@ struct FileStat: Equatable, Sendable {
+     var identity: FileIdentity
+     var size: Int64
+     var modifiedNs: Int64
++    var changedNs: Int64 = 0
+     var isRegularFile: Bool
+     var isDirectory: Bool
+ 
+@@ -34,6 +35,7 @@ struct FileStat: Equatable, Sendable {
+             isRegularFile: type == S_IFREG,
+             isDirectory: type == S_IFDIR
+         )
++        changedNs = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
+     }
+ 
+     /// Stats a path without following a final symlink.
+@@ -57,6 +59,7 @@ struct FileStat: Equatable, Sendable {
+         if let wal = lstat(path + "-wal"), wal.isRegularFile {
+             stat.size += wal.size
+             stat.modifiedNs = max(stat.modifiedNs, wal.modifiedNs)
++            stat.changedNs = max(stat.changedNs, wal.changedNs)
+         }
+         return stat
+     }
+diff --git a/macos/Sources/AgentSpeedCore/IO/FileTailer.swift b/macos/Sources/AgentSpeedCore/IO/FileTailer.swift
+index 4ce663b..b80a23a 100644
+--- a/macos/Sources/AgentSpeedCore/IO/FileTailer.swift
++++ b/macos/Sources/AgentSpeedCore/IO/FileTailer.swift
+@@ -3,7 +3,9 @@ import Foundation
+ 
+ /// Reads complete lines appended to one file (METRICS 5). Read-only, never follows symlinks.
+ struct FileTailer: Sendable {
+-    static let defaultMaxLineBytes = 32 << 20
++    // Raw multi-megabyte lines outside the projected Codex path still need
++    // an allocation ceiling. A miss is reported as incomplete in every reader.
++    static let defaultMaxLineBytes = 64 << 20
+     static let chunkBytes = 4 << 20
+     /// Files larger than this are seeded from their last `tailWindowBytes` only.
+     static let largeFileBytes: Int64 = 256 << 20
+@@ -39,6 +41,7 @@ struct FileTailer: Sendable {
+ 
+     var maxLineBytes: Int { lines.maxLineBytes }
+     var oversizedLines: Int { lines.oversizedLines }
++    var completeOffset: Int64 { offset - Int64(lines.originalLength) }
+ 
+     init(path: String, start: Start = .beginning, maxLineBytes: Int = FileTailer.defaultMaxLineBytes) {
+         self.path = path
+@@ -60,6 +63,7 @@ struct FileTailer: Sendable {
+     mutating func read(
+         expecting expected: FileIdentity? = nil,
+         onReset: () -> Void = {},
++        compactCodexStrings: Bool = false,
+         onLineAt: (UnsafeRawBufferPointer, Int64) -> Void
+     ) -> ReadResult {
+         var result = ReadResult()
+@@ -92,7 +96,9 @@ struct FileTailer: Sendable {
+         }
+         guard offset < stat.size else { return result }
+ 
+-        let capacity = Int(min(Int64(Self.chunkBytes), stat.size - offset))
++        lines.compactCodexStrings = compactCodexStrings
++        let chunk = compactCodexStrings ? 256 << 10 : Self.chunkBytes
++        let capacity = Int(min(Int64(chunk), stat.size - offset))
+         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+         defer { buffer.deallocate() }
+         while offset < stat.size {
+@@ -108,6 +114,7 @@ struct FileTailer: Sendable {
+             offset += Int64(count)
+             result.bytesRead += count
+         }
++        if lines.oversizedLines > 0 { result.oversized = true }
+         return result
+     }
+ 
+diff --git a/macos/Sources/AgentSpeedCore/IO/LineSplitter.swift b/macos/Sources/AgentSpeedCore/IO/LineSplitter.swift
+index 658c2a5..1e43f67 100644
+--- a/macos/Sources/AgentSpeedCore/IO/LineSplitter.swift
++++ b/macos/Sources/AgentSpeedCore/IO/LineSplitter.swift
+@@ -6,6 +6,12 @@ struct LineSplitter: Sendable {
+     let maxLineBytes: Int
+     private(set) var oversizedLines = 0
+     private var partial: [UInt8] = []
++    // On the usage path the memory limit bounds retained bytes. A very long
++    // string may be compacted without losing the fields that follow it.
++    var compactCodexStrings = false
++    private var quoted = false
++    private var escaped = false
++    private(set) var originalLength = 0
+     /// Stream offset of the first byte of `partial`.
+     private var partialStart: Int64 = 0
+     /// Skipping bytes until the next newline (oversized or unaligned line).
+@@ -47,26 +53,24 @@ struct LineSplitter: Sendable {
+                     } else {
+                         onLine(fragment, chunkOffset + Int64(lineStart))
+                     }
+-                } else if partial.count + fragment.count > maxLineBytes {
+-                    oversizedLines += 1
+-                    releasePartial()
+                 } else {
+-                    partial.append(contentsOf: fragment)
+-                    let start = partialStart
+-                    partial.withUnsafeBytes { onLine($0, start) }
++                    if appendIfFits(fragment) {
++                        let start = partialStart
++                        partial.withUnsafeBytes { onLine($0, start) }
++                    } else {
++                        oversizedLines += 1
++                    }
+                     releasePartial()
+                 }
+                 lineStart = lineEnd + 1
+             } else {
+                 let fragment = UnsafeRawBufferPointer(rebasing: chunk[lineStart..<chunk.count])
+                 if !discarding {
+-                    if partial.count + fragment.count > maxLineBytes {
++                    if partial.isEmpty { partialStart = chunkOffset + Int64(lineStart) }
++                    if !appendIfFits(fragment) {
+                         oversizedLines += 1
+                         releasePartial()
+                         discarding = true
+-                    } else {
+-                        if partial.isEmpty { partialStart = chunkOffset + Int64(lineStart) }
+-                        partial.append(contentsOf: fragment)
+                     }
+                 }
+                 lineStart = chunk.count
+@@ -74,7 +78,60 @@ struct LineSplitter: Sendable {
+         }
+     }
+ 
++    private mutating func appendIfFits(_ fragment: UnsafeRawBufferPointer) -> Bool {
++        if !compactCodexStrings && fragment.count > maxLineBytes - partial.count { return false }
++        append(fragment)
++        return partial.count <= maxLineBytes
++    }
++
++    private mutating func append(_ fragment: UnsafeRawBufferPointer) {
++        originalLength += fragment.count
++        guard compactCodexStrings else { appendBytes(fragment); return }
++
++        // JSONScanner never captures a Codex string over 4096 bytes. For a
++        // split line, shorten only runs of plain ASCII *inside* such a string,
++        // retaining more than its capture limit. Preserve delimiters, escapes,
++        // control bytes and UTF-8 so the normal scanner still validates them.
++        // A whole line already inside the read buffer takes the zero-copy path.
++        let keep = JSONScanner.maxCapturedStringBytes + 8
++        var from = 0
++        var i = 0
++        while i < fragment.count {
++            if quoted && !escaped {
++                let start = i
++                while i + 8 <= fragment.count,
++                      !JSONScanner.hasSpecialByte(fragment.loadUnaligned(fromByteOffset: i, as: UInt64.self)) {
++                    i += 8
++                }
++                if i - start > keep {
++                    appendBytes(UnsafeRawBufferPointer(rebasing: fragment[from..<(start + keep)]))
++                    from = i
++                }
++                if i == fragment.count { break }
++            }
++            let c = fragment[i]
++            if escaped { escaped = false }
++            else if c == UInt8(ascii: "\"") { quoted.toggle() }
++            else if quoted && c == UInt8(ascii: "\\") { escaped = true }
++            i += 1
++        }
++        appendBytes(UnsafeRawBufferPointer(rebasing: fragment[from...]))
++    }
++
++    private mutating func appendBytes(_ fragment: UnsafeRawBufferPointer) {
++        let needed = partial.count + fragment.count
++        // Long records can straddle several reads. Avoid geometric reallocations
++        // that momentarily keep two large copies. Unused capacity is not initialized.
++        if needed > (4 << 20) && needed > partial.capacity {
++            partial.reserveCapacity(min(maxLineBytes, 32 << 20))
++        }
++        partial.append(contentsOf: fragment)
++    }
++
+     private mutating func releasePartial() {
++        originalLength = 0
++        quoted = false
++        escaped = false
+         if partial.capacity > 1 << 20 {
+             partial = []
+         } else {
 diff --git a/macos/Sources/AgentSpeedCore/IO/TranscriptDiscovery.swift b/macos/Sources/AgentSpeedCore/IO/TranscriptDiscovery.swift
 index 96113cb..6b9ec38 100644
 --- a/macos/Sources/AgentSpeedCore/IO/TranscriptDiscovery.swift
@@ -131,8 +397,48 @@ index 96113cb..6b9ec38 100644
              return components.count == 1
          case .orcaSlotDatabase:
              return components.count == 3 && components[1] == "conversations" && !components[0].hasSuffix("-backup")
+diff --git a/macos/Sources/AgentSpeedCore/IO/TranscriptReader.swift b/macos/Sources/AgentSpeedCore/IO/TranscriptReader.swift
+index 1f9eae5..26c8a17 100644
+--- a/macos/Sources/AgentSpeedCore/IO/TranscriptReader.swift
++++ b/macos/Sources/AgentSpeedCore/IO/TranscriptReader.swift
+@@ -103,6 +103,23 @@ struct TranscriptReader: Sendable {
+         return plain!.read(onReset: onReset, onLine: onLine)
+     }
+ 
++    var completeOffset: Int64? { plain?.completeOffset }
++
++    /// Used for Codex token monitoring without raw tool analysis.
++    mutating func readCodexUsage(
++        onReset: () -> Void = {},
++        onMalformed: () -> Void,
++        onLine: (UnsafeRawBufferPointer, Int64) -> Void
++    ) -> FileTailer.ReadResult {
++        if plain != nil {
++            return plain!.read(onReset: onReset, compactCodexStrings: true, onLineAt: onLine)
++        }
++        if compressed != nil {
++            return compressed!.read(onReset: onReset, onMalformed: onMalformed, compactCodexStrings: true) { onLine($0, -1) }
++        }
++        return read(onReset: onReset, onMalformed: onMalformed) { onLine($0, -1) }
++    }
++
+     /// Reads every complete line appended to a plain JSONL file since the last call, with each line's byte offset
+     /// (Factory Droid's weights, METRICS 4.16). Other formats have no byte offsets and are not read this way.
+     mutating func read(onReset: () -> Void = {}, onLineAt: (UnsafeRawBufferPointer, Int64) -> Void) -> FileTailer.ReadResult {
+diff --git a/macos/Sources/AgentSpeedCore/IO/ZstdFrameTailer.swift b/macos/Sources/AgentSpeedCore/IO/ZstdFrameTailer.swift
+index 5ae0138..30ebbfa 100644
+--- a/macos/Sources/AgentSpeedCore/IO/ZstdFrameTailer.swift
++++ b/macos/Sources/AgentSpeedCore/IO/ZstdFrameTailer.swift
+@@ -102,6 +102,7 @@ struct ZstdFrameTailer: Sendable {
+             result.bytesRead += count
+             drainFrames(decoder: &decoder, onMalformed: onMalformed, onLine: onLine)
+         }
++        if lines.oversizedLines > 0 { result.oversized = true }
+         return result
+     }
+ 
 diff --git a/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift b/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift
-index 9a42194..16dcb35 100644
+index 9a42194..a17d9f9 100644
 --- a/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift
 +++ b/macos/Sources/AgentSpeedCore/Locations/MonitorConfiguration+Locations.swift
 @@ -6,7 +6,7 @@ extension TranscriptFamily {
@@ -168,8 +474,45 @@ index 9a42194..16dcb35 100644
          case .automatic: automaticRoots(of: family)
          case .path(let path): [Self.userRoot(path, family: family)]
          }
+@@ -91,8 +97,9 @@ extension MonitorConfiguration {
+     /// Every resolved root of every family, and whether it is read: never an Antigravity `*-backup` store, and never an
+     /// omp root that is a Pi root or lies inside one, which holds Pi's files (METRICS 4.7), also while Pi is off.
+     func allRoots() -> [(family: TranscriptFamily, path: String, readable: Bool)] {
+-        let pi = resolvedRoots(for: .pi)
+-        return TranscriptFamily.allCases.flatMap { family in
++        // Resolve only monitored families. The overlap check for omp still needs the Pi roots.
++        let pi = reads(.pi) || reads(.omp) ? resolvedRoots(for: .pi) : []
++        return TranscriptFamily.allCases.filter { reads($0) }.flatMap { family in
+             (family == .pi ? pi : resolvedRoots(for: family)).map { root in
+                 (family, root, Self.isReadable(root: root, family: family, piRoots: pi))
+             }
+@@ -241,7 +248,7 @@ extension MonitorConfiguration {
+     /// True when switching between the two configurations requires reading the transcripts again: when what is read
+     /// differs, not merely how the lists say it (a user location equal to the only automatic root reads the same).
+     func requiresRescan(comparedTo other: MonitorConfiguration) -> Bool {
+-        enabledSources != other.enabledSources
++        enabledSources != other.enabledSources || collectsToolMetrics != other.collectsToolMetrics
+             || TranscriptFamily.allCases.contains { resolvedRoots(for: $0) != other.resolvedRoots(for: $0) }
+             || resolvedGeminiSettings != other.resolvedGeminiSettings
+             || resolvedOpencodeRoots != other.resolvedOpencodeRoots
+diff --git a/macos/Sources/AgentSpeedCore/Models.swift b/macos/Sources/AgentSpeedCore/Models.swift
+index 4afe34b..a01a931 100644
+--- a/macos/Sources/AgentSpeedCore/Models.swift
++++ b/macos/Sources/AgentSpeedCore/Models.swift
+@@ -439,6 +439,11 @@ public enum SpeedEvent: Equatable, Sendable {
+ 
+ public struct MonitorConfiguration: Equatable, Sendable {
+     public var enabledSources: Set<SourceKind>
++    /// Tool quality scoring is independent of token counts and response timestamps.
++    public var collectsToolMetrics = true
++    /// Explicit opt-in by the menu app. A nil location keeps the library stateless.
++    public var usageCacheDirectory: URL?
++    public var rebuildUsageCache = false
+     /// Every source's location list (METRICS 2.1); a source without one reads its automatic roots.
+     public var locations: SourceLocations
+     /// Tests: replaces the automatic roots of a family that are otherwise derived from the environment and the home
 diff --git a/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift b/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift
-index b4fc411..9db8407 100644
+index b4fc411..a38b55f 100644
 --- a/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift
 +++ b/macos/Sources/AgentSpeedCore/Monitor/MonitorCore.swift
 @@ -7,9 +7,8 @@ import os
@@ -206,6 +549,17 @@ index b4fc411..9db8407 100644
      }
  
      private func rediscover() {
+@@ -303,8 +301,10 @@ final class MonitorCore: RemoteFeedSink, @unchecked Sendable {
+         guard let session, isLive else { return }
+         let began = Clock.monotonicMs()
+         if session.readDirtyDatabases() { observe(began) }
++        if session.needsUsageRebuild { return restart() }
+         let now = Date()
+         let todayStartMs = Self.todayStartMs(for: now)
++        if session.dayBoundaryChanged(todayStartMs) { return restart() }
+         let requested = subsets.withLock { $0 }
+         let (output, events) = session.advance(
+             nowMs: Clock.milliseconds(now), todayStartMs: todayStartMs, emitsEvents: true, subsets: requested
 diff --git a/macos/Sources/AgentSpeedCore/Monitor/SnapshotBuilder.swift b/macos/Sources/AgentSpeedCore/Monitor/SnapshotBuilder.swift
 index 0da4529..192559e 100644
 --- a/macos/Sources/AgentSpeedCore/Monitor/SnapshotBuilder.swift
@@ -220,6 +574,27 @@ index 0da4529..192559e 100644
              if let family = TranscriptFamily(kind) {
                  let root = session.root(for: family)
                  sources[kind] = SourceInfo(enabled: enabled, rootPath: root.path, available: root.detected, sessionCount: counts[kind] ?? 0)
+diff --git a/macos/Sources/AgentSpeedCore/Monitor/TrackedFile.swift b/macos/Sources/AgentSpeedCore/Monitor/TrackedFile.swift
+index 9680a3a..965c9bf 100644
+--- a/macos/Sources/AgentSpeedCore/Monitor/TrackedFile.swift
++++ b/macos/Sources/AgentSpeedCore/Monitor/TrackedFile.swift
+@@ -33,6 +33,8 @@ final class TrackedFile {
+     var isDirty = false
+     /// Some read of the file completed (seeded or live).
+     var wasRead = false
++    var checkpoint: UsageCheckpoint?
++    var restoredWholeFile = false
+     /// The parser keeps Codex token counts for the quota estimate (QUOTAS 10.4).
+     var collectsQuotaLines = false {
+         didSet { if collectsQuotaLines { parser.collectCodexQuotaLines() } }
+@@ -65,6 +67,7 @@ final class TrackedFile {
+     /// A Factory Droid session also changes when its sidecar does, whatever its modification time (METRICS 4.16).
+     func hasChanged(comparedTo stat: FileStat) -> Bool {
+         stat.size != lastStat.size || stat.modifiedNs != lastStat.modifiedNs || stat.identity != lastStat.identity
++            || (checkpoint != nil && stat.changedNs != lastStat.changedNs)
+             || parser.sidecarHasChanged
+     }
+ }
 diff --git a/macos/Sources/AgentSpeedCore/Monitor/TranscriptLocations.swift b/macos/Sources/AgentSpeedCore/Monitor/TranscriptLocations.swift
 index 93976ec..0e9baa3 100644
 --- a/macos/Sources/AgentSpeedCore/Monitor/TranscriptLocations.swift
@@ -248,11 +623,170 @@ index 93976ec..0e9baa3 100644
          case .gemini: defaultGeminiRoots
          case .omp: defaultOmpRoots
          case .antigravity: defaultAntigravityStores.map(antigravityRoot)
+diff --git a/macos/Sources/AgentSpeedCore/Monitor/TranscriptScan.swift b/macos/Sources/AgentSpeedCore/Monitor/TranscriptScan.swift
+index 0d2cb7c..ab9c7e1 100644
+--- a/macos/Sources/AgentSpeedCore/Monitor/TranscriptScan.swift
++++ b/macos/Sources/AgentSpeedCore/Monitor/TranscriptScan.swift
+@@ -24,8 +24,54 @@ public struct TodayScanReport: Sendable {
+     public var codexQuota: QuotaSnapshot?
+ }
+ 
++/// Minimal retention for the menu app's one-shot local usage report. Streaming updates
++/// replace earlier values for their key before the caller assigns responses to calendar days.
++final class UsageLedger {
++    struct Entry {
++        let source: SourceKind
++        let endMs: Int64
++        let usage: TokenUsage
++        let requests: Int
++        let final: Bool
++    }
++    private(set) var entries: [String: Entry] = [:]
++    var restored: [UsageDay] = []
++    func update(_ record: ResponseRecord) {
++        entries[record.key] = Entry(source: record.source, endMs: record.endMs,
++                                    usage: record.usage, requests: record.requestCount, final: record.isFinal)
++    }
++}
++
+ /// One-shot seeding without watching, used by diagnostics such as the probe.
+ public enum TranscriptScan {
++    /// Local usage only. Same discovery, startup order, parsers and de-duplication as today().
++    /// Skips the speed engine and its per-second buckets. Only counters leave the scan.
++    /// The summary flags incomplete input. The callback receives counters in no specific order.
++    public static func scanUsage(configuration: MonitorConfiguration, since start: Date, through now: Date,
++                                      visit: (SourceKind, Int64, TokenUsage, Int) -> Void) -> SeedSummary {
++        let first = Clock.milliseconds(start)
++        let last = Clock.milliseconds(now)
++        guard first <= last else {
++            var empty = SeedSummary()
++            empty.partialHistory = true
++            return empty
++        }
++        let ledger = UsageLedger()
++        let session = TranscriptSession(configuration: configuration, usageOnly: ledger, clock: { last })
++        var summary = session.seed(todayStartMs: first)
++        for row in ledger.entries.values where row.endMs >= first && row.endMs <= last {
++            if !row.final { summary.pendingUsage = true }
++            visit(row.source, row.endMs, row.usage, row.requests)
++        }
++        for row in ledger.restored where row.start >= first && row.start <= last {
++            visit(row.source, row.start, row.usage, row.totals.requests)
++        }
++        if session.unreadableFileCount > 0 || session.malformedLines > 0 || !session.unsupportedSources.isEmpty {
++            summary.partialHistory = true
++        }
++        return summary
++    }
++
+     /// With `pricing`, the engine prices every response as the app does (METRICS 9.3, 9.7).
+     public static func today(
+         configuration: MonitorConfiguration = MonitorConfiguration(),
+@@ -39,7 +85,10 @@ public enum TranscriptScan {
+         let todayStartMs = Clock.milliseconds(calendar.startOfDay(for: now))
+         // The startup time OpenBitFun's waiting records are judged at (METRICS 4.21): the evaluation time when given.
+         let startupMs = perfNowMs ?? nowMs
+-        let session = TranscriptSession(configuration: configuration, pricing: pricing, clock: { startupMs })
++        // A diagnostic replay promises individual responses, not cached daily aggregates.
++        var uncached = configuration
++        uncached.usageCacheDirectory = nil
++        let session = TranscriptSession(configuration: uncached, pricing: pricing, clock: { startupMs })
+         let seed = session.seed(todayStartMs: todayStartMs)
+         let responses = session.responses
+             .filter { $0.endMs >= todayStartMs }
 diff --git a/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift b/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
-index 4f16e7a..f735a9a 100644
+index 4f16e7a..9ef94fc 100644
 --- a/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
 +++ b/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
-@@ -193,7 +193,12 @@ final class TranscriptSession {
+@@ -8,6 +8,10 @@ public struct SeedSummary: Equatable, Sendable {
+     public var bytesRead: Int64 = 0
+     public var durationMs: Double = 0
+     public var partialHistory = false
++    public var pendingUsage = false
++    public var reusedFiles = 0
++    public var resumedFiles = 0
++    public var verificationBytes: Int64 = 0
+ 
+     public init() {}
+ }
+@@ -19,10 +23,11 @@ struct WholeFileRead: Sendable {
+     let family: TranscriptFamily
+     let fileID: FileID
+     let reader: TranscriptReader
++    let includeTools: Bool
+ 
+     func perform() -> WholeFileResult {
+         var reader = self.reader
+-        let output = TranscriptDecoder.decode(family, reader: &reader, tools: true)
++        let output = TranscriptDecoder.decode(family, reader: &reader, tools: includeTools)
+         return WholeFileResult(path: path, fileID: fileID, reader: reader, lines: output.lines, read: output.read,
+                                tools: output.tools)
+     }
+@@ -75,6 +80,7 @@ final class TranscriptSession {
+     }
+ 
+     static let startupLookbackMs: Int64 = 15 * 60_000
++    private static let hubFamilies: Set<TranscriptFamily> = [.codex, .claude, .antigravity, .gemini, .dsh, .deepseekWorker, .grokBuild]
+     static let hotWindowMs: Int64 = 120_000
+     /// Rediscovery re-checks every file whose last observed change is this recent, and the older ones in turns, each
+     /// once every `recheckTurns` rounds: FSEvents stays silent while a writer keeps its file open (METRICS 5).
+@@ -95,11 +101,24 @@ final class TranscriptSession {
+     let enabledSources: Set<SourceKind>
+     let limits: ReadingLimits
+     private let configuration: MonitorConfiguration
++    private let usageOnly: UsageLedger?
+     private(set) var roots: [Root]
+     private var files: [String: TrackedFile] = [:]
+     /// Incremental directory walks, by root path.
+     private var indexes: [String: DirectoryIndex] = [:]
+     private var deduper = Deduper()
++    private var cachedToday = [SourceKind: TokenTotals]()
++    private var cachedDay: Int64?
++    private var future = [String: ResponseRecord]()
++    private(set) var needsUsageRebuild = false
++    private var replaying = false
++    private var seedZone: String?
++    private var seedDay: Int64?
++
++    func dayBoundaryChanged(_ stamp: Int64) -> Bool {
++        guard configuration.usageCacheDirectory != nil, let seedDay else { return false }
++        return seedDay != stamp || seedZone != TimeZone.current.identifier
++    }
+     private var engine = SpeedEngine()
+     /// The quota estimate (QUOTAS 10.3, 10.4): every response the engine prices and every Codex token count read.
+     private let spendSink: (any QuotaSpendSink)?
+@@ -110,6 +129,7 @@ final class TranscriptSession {
+     private var recheckTurn = 0
+     private var pendingEvents: [SpeedEvent] = []
+     private var unreadablePaths: Set<String> = []
++    private var inaccessibleRoots: Set<String> = []
+     private var removedMalformedLines = 0
+     private(set) var partialHistory = false
+     /// The newest Codex account limits across every Codex location (QUOTAS 3); local files only.
+@@ -154,10 +174,13 @@ final class TranscriptSession {
+         limits: ReadingLimits = .standard,
+         pricing: PriceBook? = nil,
+         spendSink: (any QuotaSpendSink)? = nil,
++        usageOnly: UsageLedger? = nil,
+         clock: @escaping @Sendable () -> Int64 = { Clock.milliseconds(Date()) }
+     ) {
+         enabledSources = configuration.enabledSources
+         self.configuration = configuration
++        self.usageOnly = usageOnly
++        if configuration.usageCacheDirectory != nil { deduper.progress = UsageClaims() }
+         self.limits = limits
+         self.clock = clock
+         self.spendSink = spendSink
+@@ -180,7 +203,7 @@ final class TranscriptSession {
+         openbitfun = configuration.readsOpenbitfun
+             ? OpenBitFunSource(roots: configuration.resolvedOpenbitfunRoots, clock: clock) : nil
+         modeContext = AgentModeContext(roots: roots.filter { $0.enabled && $0.readable }.map { ($0.family, $0.path) },
+-                                       geminiSettings: configuration.resolvedGeminiSettings)
++                                       geminiSettings: configuration.reads(.gemini) ? configuration.resolvedGeminiSettings : [:])
+         refreshAvailability()
+     }
+ 
+@@ -193,7 +216,12 @@ final class TranscriptSession {
      }
  
      var watchedPaths: [String] {
@@ -266,11 +800,20 @@ index 4f16e7a..f735a9a 100644
          for directory in opencode?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
          for directory in zcode?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
          for directory in openclaw?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
-@@ -252,7 +257,12 @@ final class TranscriptSession {
+@@ -250,9 +278,21 @@ final class TranscriptSession {
+         if opencode?.refreshAvailability() == true { changed = true }
+         if zcode?.refreshAvailability() == true { changed = true }
          var resolvedRoots: Set<String> = []
++        var denied: Set<String> = []
          for index in roots.indices {
              var available = roots[index].readable && TranscriptDiscovery.isAvailable(root: roots[index].path)
 -            let detected = available || roots[index].detectionPath.map(TranscriptDiscovery.isAvailable(root:)) == true
++            // Optional clients need not be installed. A denied location, however, must not
++            // replace the last verified totals with an apparently successful empty scan.
++            if !available, roots[index].enabled, roots[index].readable,
++               access(roots[index].path, R_OK | X_OK) != 0, errno == EACCES || errno == EPERM {
++                denied.insert(roots[index].path)
++            }
 +            let detected: Bool
 +            if roots[index].family == .deepseekWorker {
 +                detected = available && FileStat.lstat(roots[index].path + "/" + DeepSeekWorkerLine.fileName)?.isRegularFile == true
@@ -280,7 +823,29 @@ index 4f16e7a..f735a9a 100644
              if available, let resolved = realpath(roots[index].path, nil) {
                  roots[index].canonicalPath = String(cString: resolved)
                  free(resolved)
-@@ -283,7 +293,9 @@ final class TranscriptSession {
+@@ -265,29 +305,109 @@ final class TranscriptSession {
+             roots[index].available = available
+             roots[index].detected = detected
+         }
++        if inaccessibleRoots != denied { changed = true }
++        inaccessibleRoots = denied
+         return changed
+     }
+ 
+     /// Pi's automatic roots follow Pi's settings, whose custom session folder may change while the app runs (METRICS
+     /// 4.13): true when they no longer match the roots this session reads. The settings file is read, never written.
+     var piRootsChanged: Bool {
+-        configuration.resolvedRoots(for: .pi) != roots.filter { $0.family == .pi }.map(\.path)
++        configuration.reads(.pi) && configuration.resolvedRoots(for: .pi) != roots.filter { $0.family == .pi }.map(\.path)
+     }
+ 
+     /// OpenClaw's state folders and the Codex homes next to its agent databases change while the app runs (a new
+     /// profile, a new agent, METRICS 2): true when they no longer match what this session reads.
+     var openclawRootsChanged: Bool {
+         if let openclaw, openclaw.roots != configuration.resolvedOpenclawRoots { return true }
+-        return configuration.resolvedRoots(for: .codex) != roots.filter { $0.family == .codex }.map(\.path)
++        return configuration.reads(.codex) && configuration.resolvedRoots(for: .codex) != roots.filter { $0.family == .codex }.map(\.path)
+     }
  
      /// The family's first detected root, else its first root (Gemini CLI, omp, Antigravity and Pi can have several).
      func root(for family: TranscriptFamily) -> Root {
@@ -291,21 +856,716 @@ index 4f16e7a..f735a9a 100644
      }
  
      // MARK: - Seeding
-@@ -712,8 +724,8 @@ final class TranscriptSession {
+ 
++    /// The hub reads lines directly in startup order. Never keep an entire large
++    /// rollout in a decoded-line array. Whole documents/databases use their native readers.
++    private func streamSeed(_ file: TrackedFile, summary: inout SeedSummary) {
++        let now = clock()
++        if let memo = file.checkpoint, let claims = deduper.progress, !configuration.rebuildUsageCache,
++           let offset = memo.restore(file: file, claims: claims, now: now, live: usageOnly == nil) {
++            if let usageOnly {
++                usageOnly.restored += memo.days
++            } else {
++                cachedDay = todayStartMs
++                for day in memo.days where day.start == todayStartMs {
++                    cachedToday[day.source, default: TokenTotals()].addCached(day.totals)
++                }
++            }
++            if offset == file.lastStat.size || file.restoredWholeFile {
++                file.wasRead = true
++                if let q = file.parser.codexQuota, q.observedMs > codexQuota?.observedMs ?? .min { codexQuota = q }
++                syncAgent(file)
++                summary.reusedFiles += 1
++                summary.verificationBytes += memo.verifiedBytes
++                return
++            }
++            summary.resumedFiles += 1
++        }
++
++        var parser = file.parser
++        var reader = file.reader
++        let memo = file.checkpoint
++        let allowed = enabledSources
++        let ledger = usageOnly
++        var changes: [ResponseUpsert] = []
++        func emit(_ update: ResponseUpsert) {
++            let record = update.record
++            guard allowed.contains(record.source) else { return }
++            memo?.record(record, now: now)
++            if let ledger { ledger.update(record) }
++            else { changes.append(update) }
++        }
++        parser.setSeeding(true)
++        let result: FileTailer.ReadResult
++        switch file.family {
++        case .codex:
++            result = reader.readCodexUsage(onMalformed: { parser.noteMalformedLine() }) { line, offset in
++                parser.consumeCodex(line, offset: offset, deduper: &deduper, emit: emit)
++            }
++        case .antigravity:
++            let (batch, read) = reader.readDatabase()
++            result = read
++            file.lastReadNs = DispatchTime.now().uptimeNanoseconds
++            parser.consume(.antigravity(batch), deduper: &deduper, emit: emit)
++        case .deepseekWorker:
++            result = reader.read(onLineAt: { line, offset in
++                parser.consume(rawLine: line, offset: offset, includeTools: false, deduper: &deduper, emit: emit)
++            })
++        default:
++            result = reader.read(onMalformed: { parser.noteMalformedLine() }) { line in
++                parser.consume(rawLine: line, includeTools: false, deduper: &deduper, emit: emit)
++            }
++        }
++        parser.setSeeding(false)
++        file.parser = parser
++        if ledger == nil || file.checkpoint != nil { file.reader = reader }
++        if !changes.isEmpty {
++            let project = projectName(of: file)
++            for change in changes { deliver(change, project: project, live: false, agent: agentState(of: file)) }
++        }
++        summary.filesRead += 1
++        summary.bytesRead += Int64(result.bytesRead)
++        finishRead(of: file, result: result)
++        if let memo, let claims = deduper.progress {
++            memo.finish(file: file, result: result, claims: claims, now: now, live: false)
++            summary.verificationBytes += memo.verifiedBytes
++        }
++        if ledger != nil { file.reader.closeConnection() }
++    }
++
+     /// Reads the startup backlog (METRICS 5). Responses are seeded: they never produce live events.
+     func seed(
+         todayStartMs: Int64,
+@@ -296,9 +416,13 @@ final class TranscriptSession {
+     ) -> SeedSummary {
+         let started = DispatchTime.now().uptimeNanoseconds
+         var summary = SeedSummary()
++        replaying = true
++        seedZone = TimeZone.current.identifier
++        seedDay = todayStartMs
++        defer { replaying = false }
+         self.todayStartMs = todayStartMs
+         refreshAvailability()
+-        _ = modeContext.refresh()
++        if usageOnly == nil { _ = modeContext.refresh() }
+ 
+         var backlog: [(file: DiscoveredFile, tracked: TrackedFile, start: FileTailer.Start)] = []
+         var droidBaselines: [TrackedFile] = []
+@@ -308,6 +432,7 @@ final class TranscriptSession {
+             for file in TranscriptDiscovery.mostRecent(discovered) where files[file.path] == nil {
+                 summary.filesDiscovered += 1
+                 var readsBacklog = file.stat.modifiedMs >= threshold
++                if usageOnly != nil && !readsBacklog { continue }
+                 let start: FileTailer.Start
+                 if !readsBacklog {
+                     start = .end(file.stat.size)
+@@ -319,7 +444,8 @@ final class TranscriptSession {
+                     partialHistory = true
+                     start = .end(file.stat.size)
+                     readsBacklog = false
+-                } else if file.stat.size > limits.largeFileBytes, !TranscriptReader.isCompressedStream(file.path) {
++                } else if file.stat.size > limits.largeFileBytes, !TranscriptReader.isCompressedStream(file.path),
++                          !Self.hubFamilies.contains(root.family) {
+                     // Compressed sessions are always read whole (METRICS 5.3).
+                     partialHistory = true
+                     if TranscriptReader.isFrameStream(file.path) {
+@@ -352,12 +478,19 @@ final class TranscriptSession {
+                                reader: item.tracked.reader)
+         }
+         let totalBytes = max(1, jobs.reduce(Int64(0)) { $0 + $1.size })
+-        let decoder = OrderedDecoder(jobs: jobs, maxBytesAhead: Self.backlogBytesAhead)
+-        if !jobs.isEmpty {
+-            // At the caller's priority, as a concurrent loop on its queue would run.
+-            decoder.start(workers: min(jobs.count, max(1, min(ProcessInfo.processInfo.activeProcessorCount,
+-                                                                Self.maxDecodeWorkers))),
+-                          qos: Thread.current.qualityOfService)
++        // The weekly reader covers many more files and needs no tool or speed analysis.
++        let compact = usageOnly != nil
++        let light = compact || !configuration.collectsToolMetrics
++        func streams(_ job: OrderedDecoder.Job) -> Bool {
++            Self.hubFamilies.contains(job.family) && (light || configuration.usageCacheDirectory != nil || job.size > limits.largeFileBytes ||
++                (job.family == .codex && job.size > Int64(limits.maxLineBytes)))
++        }
++        let pending = jobs.filter { !streams($0) }
++        let decoder = OrderedDecoder(jobs: pending, maxBytesAhead: light ? 32 << 20 : Self.backlogBytesAhead,
++                                     includeTools: !light)
++        if !pending.isEmpty {
++            let workers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, light ? 3 : Self.maxDecodeWorkers))
++            decoder.start(workers: min(pending.count, workers), qos: Thread.current.qualityOfService)
+         }
+         var consumedBytes: Int64 = 0
+         for (file, job) in zip(ordered, jobs) {
+@@ -365,10 +498,16 @@ final class TranscriptSession {
+                 decoder.cancel()
+                 break
+             }
++            if streams(job) {
++                streamSeed(file, summary: &summary)
++                consumedBytes += job.size
++                progress(min(1, Double(consumedBytes) / Double(totalBytes)))
++                continue
++            }
+             guard let result = decoder.next() else { break }
+             consumedBytes += job.size
+             progress(min(1, Double(consumedBytes) / Double(totalBytes)))
+-            file.reader = result.reader
++            if !compact { file.reader = result.reader }
+             if file.family.isDatabase { file.lastReadNs = DispatchTime.now().uptimeNanoseconds }
+             summary.filesRead += 1
+             summary.bytesRead += Int64(result.read.bytesRead)
+@@ -379,7 +518,7 @@ final class TranscriptSession {
+             file.parser.consume(result.lines, tools: result.tools, deduper: &deduper) { upserts.append($0) }
+             file.parser.setSeeding(false)
+             if !result.read.failed { _ = file.parser.finishReadCycle { upserts.append($0) } }
+-            let project = projectName(of: file)
++            let project = compact ? "" : projectName(of: file)
+             for upsert in upserts { deliver(upsert, project: project, live: false, agent: agentState(of: file)) }
+             finishRead(of: file, result: result.read)
+         }
+@@ -429,7 +568,7 @@ final class TranscriptSession {
+             summary.filesRead += openbitfun.filesRead
+             summary.bytesRead += openbitfun.bytesRead
+         }
+-        refreshModeContext()
++        if !compact { refreshModeContext() }
+         summary.partialHistory = partialHistory
+         summary.durationMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+         return summary
+@@ -681,6 +820,20 @@ final class TranscriptSession {
+ 
+     @discardableResult
+     private func read(_ file: TrackedFile, live: Bool) -> Bool {
++        if live, configuration.usageCacheDirectory != nil, let now = file.family.stat(file.path),
++           file.wasRead || file.lastStat.modifiedMs < todayStartMs - Self.startupLookbackMs {
++            guard file.hasChanged(comparedTo: now) || file.isDirty else { return false }
++            let old = file.lastStat
++            if !file.wasRead || file.restoredWholeFile || old.identity != now.identity || now.size < old.size ||
++                (now.size == old.size && now.modifiedNs == old.modifiedNs && now.changedNs != old.changedNs) ||
++                (!file.family.isDatabase && now.size == old.size && now.modifiedNs != old.modifiedNs) ||
++                (now.size > old.size && file.checkpoint?.prefixChanged(file) == true) ||
++                (file.checkpoint?.invalid == true && file.state.malformedLines > 0) {
++                // Only a fresh dedupe ledger can retract previously counted rows.
++                needsUsageRebuild = true
++                return true
++            }
++        }
+         if live, let schedule = wholeFileReads, file.reader.readsWholeFile {
+             guard !file.wholeReadInFlight else {
+                 file.wholeReadAgain = true
+@@ -689,7 +842,8 @@ final class TranscriptSession {
+             file.wholeReadInFlight = true
+             file.isDirty = false
+             if let stat = file.family.stat(file.path) { file.lastStat = stat }
+-            schedule(WholeFileRead(path: file.path, family: file.family, fileID: file.fileID, reader: file.reader))
++            schedule(WholeFileRead(path: file.path, family: file.family, fileID: file.fileID, reader: file.reader,
++                                   includeTools: configuration.collectsToolMetrics))
+             return false
+         }
+         if file.family.isDatabase { return readDatabase(file, live: live) }
+@@ -699,8 +853,13 @@ final class TranscriptSession {
+         for upsert in upserts { deliver(upsert, project: projectName(of: file), live: live, agent: agentState(of: file)) }
+         upserts.removeAll(keepingCapacity: true)
+         func consume(_ bytes: UnsafeRawBufferPointer, at offset: Int64) {
+-            file.parser.consume(rawLine: bytes, offset: offset, deduper: &deduper,
+-                                emit: { upserts.append($0) }, onToolResult: { completions.append($0) })
++            if file.family == .codex && !configuration.collectsToolMetrics {
++                file.parser.consumeCodex(bytes, offset: offset, deduper: &deduper) { upserts.append($0) }
++            } else {
++                file.parser.consume(rawLine: bytes, offset: offset, includeTools: configuration.collectsToolMetrics,
++                                    deduper: &deduper,
++                                    emit: { upserts.append($0) }, onToolResult: { completions.append($0) })
++            }
+             if !upserts.isEmpty {
+                 let project = projectName(of: file)
+                 for upsert in upserts { deliver(upsert, project: project, live: live, agent: agentState(of: file)) }
+@@ -712,8 +871,11 @@ final class TranscriptSession {
              }
          }
          let result: FileTailer.ReadResult
 -        if file.family == .droid {
 -            // Byte offsets weigh each call's share of the sidecar's growth (METRICS 4.16).
-+        if file.family == .droid || file.family == .deepseekWorker {
++        if file.family == .codex && !configuration.collectsToolMetrics {
++            result = file.reader.readCodexUsage(onReset: { file.resetParser() },
++                                                onMalformed: { file.parser.noteMalformedLine() }, onLine: consume)
++        } else if file.family == .droid || file.family == .deepseekWorker {
 +            // Droid allocates bytes by offset. Worker receipts use it to distinguish same-second calls.
              result = file.reader.read(onReset: { file.resetParser() }, onLineAt: consume)
          } else {
              result = file.reader.read(onReset: { file.resetParser() }, onMalformed: { file.parser.noteMalformedLine() }) { bytes in
+@@ -813,6 +975,9 @@ final class TranscriptSession {
+         } else if let stat = result.stat {
+             file.lastStat = stat
+         }
++        if !replaying, let memo = file.checkpoint, let claims = deduper.progress {
++            memo.finish(file: file, result: result, claims: claims, now: clock(), live: true)
++        }
+         syncAgent(file)
+     }
+ 
+@@ -854,7 +1019,19 @@ final class TranscriptSession {
+             parentLinksAreStale = false
+             remoteParentsChanged = false
+         }
+-        let output = engine.advance(nowMs: nowMs, todayStartMs: todayStartMs, emitsEvents: emitsEvents, subsets: subsets)
++        if !future.isEmpty {
++            for (key, record) in future where record.endMs <= nowMs {
++                future[key] = nil
++                engine.upsert(record, project: "", isCompletion: false, emitsEvents: false)
++            }
++        }
++        var output = engine.advance(nowMs: nowMs, todayStartMs: todayStartMs, emitsEvents: emitsEvents, subsets: subsets)
++        if cachedDay == todayStartMs {
++            for (source, totals) in cachedToday {
++                output.today.addCached(totals)
++                output.todayBySource[source, default: TokenTotals()].addCached(totals)
++            }
++        }
+         let events = pendingEvents + output.events
+         pendingEvents.removeAll()
+         return (output, events)
+@@ -870,7 +1047,7 @@ final class TranscriptSession {
+     }
+ 
+     var unreadableFileCount: Int {
+-        unreadablePaths.count + (opencode?.unreadableCount ?? 0) + (zcode?.unreadableCount ?? 0)
++        inaccessibleRoots.count + unreadablePaths.count + (opencode?.unreadableCount ?? 0) + (zcode?.unreadableCount ?? 0)
+             + (openclaw?.unreadableDatabaseCount ?? 0) + (hermes?.unreadableFileCount ?? 0) + (devin?.unreadableCount ?? 0)
+             + (qoder?.unreadableCount ?? 0) + (openbitfun?.unreadableCount ?? 0)
+     }
+@@ -922,6 +1099,18 @@ final class TranscriptSession {
+     /// `agent`: the state of the agent the response belongs to, as read so far; nil falls back to what the engine holds.
+     private func deliver(_ upsert: ResponseUpsert, project: String, live: Bool, agent: @autoclosure () -> AgentState?) {
+         guard enabledSources.contains(upsert.record.source) else { return }
++        if !replaying, let memo = files[upsert.record.agentId]?.checkpoint {
++            memo.record(upsert.record, now: clock())
++        }
++        if usageOnly == nil, upsert.record.endMs > clock() {
++            future[upsert.record.key] = upsert.record
++            return
++        }
++        if !future.isEmpty { future[upsert.record.key] = nil }
++        if let usageOnly {
++            usageOnly.update(upsert.record)
++            return
++        }
+         let nowMs = live ? clock() : nil
+         let id = upsert.record.agentId
+         if let event = engine.upsert(upsert.record, project: project, isCompletion: upsert.isCompletion, emitsEvents: live,
+@@ -937,6 +1126,7 @@ final class TranscriptSession {
+     }
+ 
+     private func syncAgent(_ file: TrackedFile) {
++        guard usageOnly == nil else { return }
+         let state = file.state
+         if state.lastLineMs != nil, enabledSources.contains(state.source) {
+             let member = AgentParents.Member(id: file.path, family: file.family, thread: state.thread)
+@@ -1104,6 +1294,9 @@ final class TranscriptSession {
+             maxLineBytes: limits.maxLineBytes
+         )
+         nextFileID &+= 1
++        if let directory = configuration.usageCacheDirectory, Self.hubFamilies.contains(family) {
++            tracked.checkpoint = UsageCheckpoint(file: tracked, directory: directory)
++        }
+         if spendSink != nil, family == .codex { tracked.collectsQuotaLines = true }
+         files[file.path] = tracked
+         return tracked
+@@ -1111,6 +1304,7 @@ final class TranscriptSession {
+ 
+     private func untrack(_ path: String) {
+         guard let file = files.removeValue(forKey: path) else { return }
++        if file.wasRead && file.checkpoint != nil { needsUsageRebuild = true }
+         removedMalformedLines += file.state.malformedLines
+         unreadablePaths.remove(path)
+         removeAgent(path)
+diff --git a/macos/Sources/AgentSpeedCore/Monitor/UsageCheckpoint.swift b/macos/Sources/AgentSpeedCore/Monitor/UsageCheckpoint.swift
+new file mode 100644
+index 0000000..8d98361
+--- /dev/null
++++ b/macos/Sources/AgentSpeedCore/Monitor/UsageCheckpoint.swift
+@@ -0,0 +1,370 @@
++import CryptoKit
++import Darwin
++import Foundation
++
++/// The caller supplies an app-private, versioned cache directory. All cache data
++/// are disposable. There are no transcript paths, session IDs or prompts on disk.
++public enum UsageDisk {
++    public static func digest(_ value: String) -> String {
++        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
++    }
++
++    public static func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
++        guard let st = FileStat.lstat(url.path), st.isRegularFile, st.size > 32, st.size <= 8 << 20,
++            let blob = try? Data(contentsOf: url), blob.count > 32
++        else { return nil }
++        let payload = blob.dropFirst(32)
++        guard SHA256.hash(data: payload).elementsEqual(blob.prefix(32)) else { return nil }
++        return try? JSONDecoder().decode(type, from: payload)
++    }
++
++    @discardableResult public static func save<T: Encodable>(_ value: T, to url: URL) -> Bool {
++        let folder = url.deletingLastPathComponent()
++        guard FileStat.lstat(folder.path)?.isDirectory == true,
++            let payload = try? JSONEncoder().encode(value), payload.count < (8 << 20) - 32
++        else { return false }
++        do {
++            var blob = Data(SHA256.hash(data: payload))
++            blob.append(payload)
++            try blob.write(to: url, options: .atomic)
++            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
++            return true
++        } catch { return false }
++    }
++}
++
++/// Ownership across live, restored, and archived files. The current file is
++/// never persisted if any of its claims depended on a different file.
++final class UsageClaims: @unchecked Sendable {
++    // The same serial owner as TranscriptSession and its deduper.
++    private var owners: [UInt64: FileID] = [:]
++    private var byFile: [FileID: [UInt64]] = [:]
++    private var conflicts = Set<FileID>()
++    var count: Int { owners.count }
++
++    private static func fingerprint(_ key: String) -> UInt64 {
++        SHA256.hash(data: Data(key.utf8)).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
++    }
++
++    func owner(_ key: String) -> FileID? { owners[Self.fingerprint(key)] }
++
++    func other(_ key: String, for file: FileID) -> Bool {
++        if let id = owner(key), id != file {
++            conflicts.insert(file)
++            return true
++        }
++        return false
++    }
++
++    func claim(_ key: String, for file: FileID) -> Deduper.Claim {
++        let hash = Self.fingerprint(key)
++        if let id = owners[hash] {
++            if id == file { return .sameFile }
++            conflicts.insert(file)
++            return .otherFile
++        }
++        owners[hash] = file
++        byFile[file, default: []].append(hash)
++        return .new
++    }
++
++    func keys(for file: FileID) -> Data? {
++        guard !conflicts.contains(file) else { return nil }
++        return (byFile[file] ?? []).withUnsafeBytes { Data($0) }
++    }
++
++    func restore(_ data: Data, for file: FileID) -> Bool {
++        guard data.count % 8 == 0 else { return false }
++        let keys = data.withUnsafeBytes { bytes in
++            stride(from: 0, to: bytes.count, by: 8).map {
++                bytes.loadUnaligned(fromByteOffset: $0, as: UInt64.self)
++            }
++        }
++        guard keys.allSatisfy({ owners[$0] == nil }) else { return false }
++        for hash in keys { owners[hash] = file }
++        byFile[file] = keys
++        return true
++    }
++}
++
++struct UsageDay: Codable {
++    let start: Int64
++    let source: SourceKind
++    var totals = TokenTotals()
++    var usage: TokenUsage {
++        TokenUsage(
++            input: totals.input, cachedInput: totals.cachedInput, cacheWriteInput: totals.cacheWriteInput,
++            output: totals.output, reasoning: totals.reasoning)
++    }
++    var valid: Bool {
++        [
++            totals.requests, totals.input, totals.cachedInput, totals.cacheWriteInput, totals.output,
++            totals.reasoning,
++        ]
++        .allSatisfy { (0...Int.max / 16).contains($0) } && totals.cachedInput <= totals.input
++    }
++}
++
++extension TokenTotals {
++    mutating func addCached(_ other: Self) {
++        requests = requests.saturatingAdd(other.requests)
++        input = input.saturatingAdd(other.input)
++        cachedInput = cachedInput.saturatingAdd(other.cachedInput)
++        cacheWriteInput = cacheWriteInput.saturatingAdd(other.cacheWriteInput)
++        output = output.saturatingAdd(other.output)
++        reasoning = reasoning.saturatingAdd(other.reasoning)
++    }
++}
++
++/// Numeric parser position. The header, latest model and quota are re-read by
++/// byte offset only when necessary; none of those values enter the cache.
++struct CodexPosition: Codable, Sendable {
++    var header: Int64?
++    var context: Int64?
++    var quota: Int64?
++    var pendingStart: Int64?
++    var firstOutput: Int64?
++    var streaming = false
++    var modern = false
++    var legacy: CodexRawUsage?
++    var phase = AgentPhase.idle
++    var since: Int64?
++    var inFlight: Int64?
++    var lastLine: Int64?
++}
++
++private struct FileSnapshot: Codable {
++    static let format = 2
++    let version: Int
++    let file: String
++    let zone: String
++    let size: Int64
++    let modified: Int64
++    let changed: Int64
++    let completed: Int64
++    let sample: Data
++    let when: Int64
++    let days: [UsageDay]
++    let keys: Data
++    let position: CodexPosition?
++}
++
++/// One checkpoint per discovered file. Replaced files get a new identity.
++/// A change at the same length is a rewrite, never an append.
++final class UsageCheckpoint {
++    private let url: URL
++    private let fileKey: String
++    private let zone: String
++    private let seekable: Bool
++    private(set) var days: [UsageDay] = []
++    private var pending: [String: ResponseRecord] = [:]
++    private var failed = false
++    private var lastSave: Int64 = 0
++    private var dirty = false
++    private var previousSample: (Int64, Data)?
++    private var beganAt: Int64?
++    private var nextDay: Int64?
++    private let calendar = Calendar.current
++    var invalid: Bool { failed }
++    private(set) var verifiedBytes: Int64 = 0
++
++    init(file: TrackedFile, directory: URL) {
++        let identity = file.lastStat.identity
++        fileKey = UsageDisk.digest(
++            "\(file.family.rawValue)|\(identity.device):\(identity.inode)|\(file.path)")
++        url = directory.appendingPathComponent(fileKey + ".usage")
++        zone = "\(calendar.identifier)|\(calendar.timeZone.identifier)"
++        seekable =
++            (file.family == .codex || file.family == .deepseekWorker)
++            && !TranscriptReader.isCompressedStream(file.path) && !TranscriptReader.isFrameStream(file.path)
++    }
++
++    static func cutoff(now: Int64) -> Int64 {
++        let cal = Calendar.current
++        let today = cal.startOfDay(for: Date(timeIntervalSince1970: Double(now) / 1000))
++        return Clock.milliseconds(cal.date(byAdding: .day, value: -6, to: today) ?? today)
++    }
++
++    func invalidate() { failed = true }
++
++    /// Metadata proves an unchanged snapshot. On growth check blocks of the
++    /// prefix including the previous boundary to catch truncation/replacement.
++    private func sample(path: String, length: Int64, identity: FileIdentity) -> Data? {
++        guard length >= 0 else { return nil }
++        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
++        guard fd >= 0 else { return nil }
++        defer { Darwin.close(fd) }
++        guard let st = FileStat.fstat(fd), st.isRegularFile, st.identity == identity, st.size >= length else {
++            return nil
++        }
++        var digest = SHA256()
++        let block = min(4096, Int(length))
++        var bytes = Data(count: block)
++        let positions = Set([0, max(0, length / 2 - Int64(block) / 2), length - Int64(block)]).sorted()
++        if block > 0 {
++            for position in positions {
++                guard
++                    bytes.withUnsafeMutableBytes({ Darwin.pread(fd, $0.baseAddress, block, position) })
++                        == block
++                else { return nil }
++                verifiedBytes += Int64(block)
++                digest.update(data: bytes)
++            }
++        }
++        return Data(digest.finalize())
++    }
++
++    private func contextLine(_ offset: Int64, file: TrackedFile, end: Int64) -> CodexLine? {
++        guard offset >= 0, offset < end else { return nil }
++        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
++        guard fd >= 0 else { return nil }
++        defer { Darwin.close(fd) }
++        guard let st = FileStat.fstat(fd), st.isRegularFile, st.identity == file.lastStat.identity else {
++            return nil
++        }
++        var buffer = Data(count: 4096)
++        var line = Data()
++        while offset + Int64(line.count) < end && line.count < 32 << 20 {
++            let at = offset + Int64(line.count)
++            let n = buffer.withUnsafeMutableBytes {
++                Darwin.pread(fd, $0.baseAddress, min(4096, Int(end - at)), at)
++            }
++            guard n > 0 else { return nil }
++            verifiedBytes += Int64(n)
++            if let stop = buffer.prefix(n).firstIndex(of: 10) {
++                line.append(buffer.prefix(stop))
++                guard case .line(let value) = line.withUnsafeBytes({ CodexLineExtractor.extract($0) }) else {
++                    return nil
++                }
++                return value
++            }
++            line.append(buffer.prefix(n))
++        }
++        return nil
++    }
++
++    /// Returns the byte position of the last complete line, or nil for a cold read.
++    func restore(file: TrackedFile, claims: UsageClaims, now: Int64, live: Bool) -> Int64? {
++        let stat = file.lastStat
++        guard let saved = UsageDisk.load(FileSnapshot.self, from: url),
++            saved.version == FileSnapshot.format, saved.file == fileKey, saved.zone == zone,
++            saved.when <= now, saved.when >= Self.cutoff(now: now),
++            saved.size >= 0, saved.size <= stat.size, saved.completed >= 0, saved.completed <= saved.size,
++            saved.days.allSatisfy({ $0.valid && file.family.sources.contains($0.source) }),
++            (saved.size == stat.size && saved.modified == stat.modifiedNs && saved.changed == stat.changedNs)
++                || (seekable && saved.size < stat.size && saved.modified <= stat.modifiedNs)
++        else { return nil }
++        if seekable && saved.size != stat.size {
++            guard sample(path: file.path, length: saved.completed, identity: stat.identity) == saved.sample
++            else { return nil }
++        }
++        var parser = file.parser
++        if file.family == .codex && seekable {
++            guard let position = saved.position else { return nil }
++            if live || saved.completed < stat.size {
++                guard
++                    parser.restoreCodex(
++                        position, read: { self.contextLine($0, file: file, end: saved.completed) })
++                else { return nil }
++            }
++        }
++        guard claims.restore(saved.keys, for: file.fileID) else { return nil }
++        file.parser = parser
++        let cutoff = Self.cutoff(now: now)
++        days = saved.days.filter { $0.start >= cutoff }
++        lastSave = saved.when
++        previousSample = (saved.completed, saved.sample)
++        if seekable {
++            file.reader = TranscriptReader(path: file.path, start: .end(saved.completed))
++        } else {
++            file.restoredWholeFile = true
++        }
++        return saved.completed
++    }
++
++    func record(_ row: ResponseRecord, now: Int64) {
++        guard !failed else { return }
++        if row.endMs > now {
++            failed = true
++            return
++        }
++        if seekable {
++            accumulate(row)
++        } else {
++            pending[row.key] = row
++        }
++    }
++
++    private func accumulate(_ row: ResponseRecord) {
++        guard row.isFinal else {
++            failed = true
++            return
++        }
++        if let first = beganAt, let end = nextDay, row.endMs >= first && row.endMs < end {
++            // Most receipts fall into the same day as the previous one.
++        } else {
++            let d = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(row.endMs) / 1000))
++            beganAt = Clock.milliseconds(d)
++            nextDay = calendar.date(byAdding: .day, value: 1, to: d).map(Clock.milliseconds)
++        }
++        guard let day = beganAt else { return }
++        let idx = days.lastIndex { $0.start == day && $0.source == row.source } ?? days.count
++        if idx == days.count { days.append(UsageDay(start: day, source: row.source)) }
++        let u = row.usage
++        days[idx].totals.addCached(
++            TokenTotals(
++                requests: row.requestCount, input: u.input, cachedInput: u.cachedInput,
++                cacheWriteInput: u.cacheWriteInput, output: u.output, reasoning: u.reasoning))
++        dirty = true
++    }
++
++    func prefixChanged(_ file: TrackedFile) -> Bool {
++        guard seekable, let (length, stamp) = previousSample else { return false }
++        return sample(path: file.path, length: length, identity: file.lastStat.identity) != stamp
++    }
++
++    /// Never checkpoint an incomplete read or a database changed during the read.
++    func finish(file: TrackedFile, result: FileTailer.ReadResult, claims: UsageClaims, now: Int64, live: Bool)
++    {
++        guard !failed, !file.restoredWholeFile else { return }
++        guard !result.failed, !result.oversized, !result.didReset, !file.parser.isUnsupported,
++            !file.parser.hasPartialHistory, file.state.malformedLines == 0
++        else {
++            failed = true
++            return
++        }
++        if !seekable {
++            guard !live else {
++                pending.removeAll()
++                return
++            }
++            for row in pending.values { accumulate(row) }
++            pending.removeAll()
++        }
++        guard !failed, !live || (dirty && now - lastSave >= 10_000) else { return }
++        guard let keys = claims.keys(for: file.fileID), let stat = file.family.stat(file.path),
++            stat == file.lastStat
++        else { return }
++        let offset = file.reader.completeOffset ?? stat.size
++        var digest = Data()
++        if seekable {
++            guard offset >= 0, offset <= stat.size,
++                let hash = sample(path: file.path, length: offset, identity: stat.identity)
++            else { return }
++            digest = hash
++        }
++        let cutoff = Self.cutoff(now: now)
++        days.removeAll { $0.start < cutoff }
++        guard days.count <= 14, days.allSatisfy(\.valid) else { return }
++        let saved = FileSnapshot(
++            version: FileSnapshot.format, file: fileKey, zone: zone, size: stat.size,
++            modified: stat.modifiedNs, changed: stat.changedNs,
++            completed: offset, sample: digest, when: now, days: days, keys: keys,
++            position: seekable ? file.parser.codexPosition : nil)
++        if UsageDisk.save(saved, to: url) {
++            lastSave = now
++            previousSample = (offset, digest)
++            dirty = false
++        }
++    }
++}
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift b/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
-index dea3b10..f53cf41 100644
+index dea3b10..c1ec3b5 100644
 --- a/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
 +++ b/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
+@@ -1,7 +1,7 @@
+ import Foundation
+ 
+ /// Raw Codex usage object (`usage`, `total_token_usage`, `last_token_usage`).
+-struct CodexRawUsage: Equatable, Sendable {
++struct CodexRawUsage: Equatable, Sendable, Codable {
+     var input = 0
+     var cached = 0
+     var cacheWrite = 0
 @@ -55,7 +55,7 @@ enum CodexLineKind: Equatable, Sendable {
      case input
      case output
@@ -328,10 +1588,80 @@ index dea3b10..f53cf41 100644
              guard let payload, let type = payload.type else { return .other }
              switch type {
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift b/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
-index 5fc3e56..fb0027d 100644
+index 5fc3e56..07d9fbe 100644
 --- a/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
 +++ b/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
-@@ -136,11 +136,13 @@ struct CodexParser: Sendable {
+@@ -12,6 +12,52 @@ struct CodexParser: Sendable {
+     private var myAgentPath = CodexParser.defaultAgentPath
+     private var pendingStartMs: Int64?
+     private var streaming = false
++    private var location: Int64?
++    private var headerOffset: Int64?
++    private var contextOffset: Int64?
++    private var quotaOffset: Int64?
++
++    var position: CodexPosition {
++        CodexPosition(header: headerOffset, context: contextOffset, quota: quotaOffset, pendingStart: pendingStartMs,
++                      firstOutput: firstOutputMs, streaming: streaming, modern: sawModernUsage,
++                      legacy: previousLegacyTotals, phase: state.phase, since: state.phaseSinceMs,
++                      inFlight: state.inFlightStartMs, lastLine: state.lastLineMs)
++    }
++
++    mutating func consumeAt(_ offset: Int64, bytes: UnsafeRawBufferPointer, deduper: inout Deduper, emit: (ResponseUpsert) -> Void) {
++        location = offset >= 0 ? offset : nil
++        consume(CodexLineExtractor.extract(bytes), deduper: &deduper, emit: emit)
++        location = nil
++    }
++
++    mutating func restore(_ saved: CodexPosition, read: (Int64) -> CodexLine?) -> Bool {
++        var empty = Deduper(capacity: 1)
++        if let index = saved.header {
++            guard let line = read(index), case .sessionMeta = line.kind else { return false }
++            consume(.line(line), deduper: &empty) { _ in }
++            headerOffset = index
++        }
++        if let index = saved.context {
++            guard let line = read(index), case .turnContext = line.kind else { return false }
++            consume(.line(line), deduper: &empty) { _ in }
++            contextOffset = index
++        }
++        if let index = saved.quota {
++            guard let line = read(index), let limits = line.rateLimits, let stamp = line.timestampMs else { return false }
++            noteQuota(limits, at: stamp)
++            quotaOffset = index
++        }
++        pendingStartMs = saved.pendingStart
++        firstOutputMs = saved.firstOutput
++        streaming = saved.streaming
++        sawModernUsage = saved.modern
++        previousLegacyTotals = saved.legacy
++        state.phase = saved.phase
++        state.phaseSinceMs = saved.since
++        state.inFlightStartMs = saved.inFlight
++        state.lastLineMs = saved.lastLine
++        return true
++    }
+     /// The output line that started the streaming response (METRICS 4.2).
+     private var firstOutputMs: Int64?
+     private var sawModernUsage = false
+@@ -80,6 +126,7 @@ struct CodexParser: Sendable {
+             // Only the first session_meta applies; sub-agent files copy their parent's right after their own.
+             guard state.thread == nil else { return }
+             state.noteLine(at: timestamp)
++            headerOffset = location
+             state.thread = SessionThread(id: meta.id, parentId: meta.parentThreadId, createdMs: timestamp)
+             if let cwd = meta.cwd { state.setProject(fromWorkingDirectory: cwd) }
+             myAgentPath = meta.agentPath ?? Self.defaultAgentPath
+@@ -121,7 +168,7 @@ struct CodexParser: Sendable {
+             return
+ 
+         case .turnContext(let model, let cwd):
+-            if let model { state.model = model }
++            if let model { state.model = model; contextOffset = location }
+             if let cwd { state.setProject(fromWorkingDirectory: cwd) }
+ 
+         case .input:
+@@ -136,11 +183,13 @@ struct CodexParser: Sendable {
              streaming = true
              state.setPhase(.generating, at: timestamp, inFlightStartMs: pendingStartMs ?? timestamp)
  
@@ -347,7 +1677,15 @@ index 5fc3e56..fb0027d 100644
  
          case .legacyUsage(let threadId, let info):
              if sawModernUsage {
-@@ -196,13 +198,14 @@ struct CodexParser: Sendable {
+@@ -180,6 +229,7 @@ struct CodexParser: Sendable {
+             if !line.windows.isEmpty { quotaLines?.append(line) }
+         }
+         guard !windows.isEmpty, timestamp > quota?.observedMs ?? .min else { return }
++        quotaOffset = location
+         quota = QuotaSnapshot(source: .codex, observedMs: timestamp, windows: windows)
+     }
+ 
+@@ -196,13 +246,14 @@ struct CodexParser: Sendable {
      }
  
      /// `modes`: a snapshot of the context, plus the response's own request facts.
@@ -364,6 +1702,43 @@ index 5fc3e56..fb0027d 100644
              startMs: pendingStartMs,
              endMs: timestamp,
              usage: usage,
+diff --git a/macos/Sources/AgentSpeedCore/Parsing/Deduper.swift b/macos/Sources/AgentSpeedCore/Parsing/Deduper.swift
+index 001080a..83e3642 100644
+--- a/macos/Sources/AgentSpeedCore/Parsing/Deduper.swift
++++ b/macos/Sources/AgentSpeedCore/Parsing/Deduper.swift
+@@ -23,6 +23,7 @@ struct Deduper: Sendable {
+     private var ring: [String] = []
+     private var head = 0
+     private var ledger: KeyLedger?
++    var progress: UsageClaims?
+ 
+     init(capacity: Int = Deduper.defaultCapacity) {
+         self.capacity = max(1, capacity)
+@@ -41,20 +42,23 @@ struct Deduper: Sendable {
+         ledger?.insertSettled(hashes)
+     }
+ 
+-    var count: Int { ledger?.count ?? owners.count }
++    var count: Int { progress?.count ?? ledger?.count ?? owners.count }
+ 
+     func contains(_ key: String) -> Bool {
++        if let progress { return progress.owner(key) != nil }
+         if let ledger { return ledger.contains(KeyHash.fnv1a(key)) }
+         return owners[key] != nil
+     }
+ 
+     /// True when another file already owns the key; never claims it.
+     func isOwnedByOtherFile(_ key: String, for file: FileID) -> Bool {
++        if let progress { return progress.other(key, for: file) }
+         if let ledger { return ledger.isOwnedElsewhere(KeyHash.fnv1a(key), by: file) }
+         return owners[key].map { $0 != file } ?? false
+     }
+ 
+     mutating func claim(_ key: String, for file: FileID) -> Claim {
++        if let progress { return progress.claim(key, for: file) }
+         if ledger != nil { return ledger!.claim(KeyHash.fnv1a(key), for: file) }
+         if let owner = owners[key] {
+             return owner == file ? .sameFile : .otherFile
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/DeepSeekWorkerLine.swift b/macos/Sources/AgentSpeedCore/Parsing/DeepSeekWorkerLine.swift
 new file mode 100644
 index 0000000..eb3754f
@@ -412,8 +1787,21 @@ index 0000000..eb3754f
 +        return Array(local.utf8).withUnsafeBufferPointer { WallClock($0)?.unixMs(in: .current) }
 +    }
 +}
+diff --git a/macos/Sources/AgentSpeedCore/Parsing/JSONScanner.swift b/macos/Sources/AgentSpeedCore/Parsing/JSONScanner.swift
+index 571dcf2..b73678c 100644
+--- a/macos/Sources/AgentSpeedCore/Parsing/JSONScanner.swift
++++ b/macos/Sources/AgentSpeedCore/Parsing/JSONScanner.swift
+@@ -736,7 +736,7 @@ struct JSONScanner {
+ 
+     /// True when any byte is a quote, a backslash, a control character or non-ASCII.
+     @inline(__always)
+-    private static func hasSpecialByte(_ word: UInt64) -> Bool {
++    static func hasSpecialByte(_ word: UInt64) -> Bool {
+         let ones: UInt64 = 0x0101_0101_0101_0101
+         let high: UInt64 = 0x8080_8080_8080_8080
+         let quote = word ^ (ones &* 0x22)
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift b/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift
-index 390f121..6a70830 100644
+index 390f121..046a531 100644
 --- a/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift
 +++ b/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift
 @@ -7,6 +7,8 @@ enum TranscriptFamily: String, CaseIterable, Sendable {
@@ -451,7 +1839,24 @@ index 390f121..6a70830 100644
          case .gemini: gemini = GeminiParser(agentId: agentId, fileID: fileID)
          case .omp: omp = OmpParser(agentId: agentId, fileID: fileID, root: root)
          case .antigravity: antigravity = AntigravityParser(agentId: agentId, fileID: fileID)
-@@ -226,6 +229,7 @@ struct TranscriptParser: Sendable {
+@@ -211,6 +214,16 @@ struct TranscriptParser: Sendable {
+         }
+     }
+ 
++    var codexPosition: CodexPosition? { codex?.position }
++
++    mutating func restoreCodex(_ position: CodexPosition, read: (Int64) -> CodexLine?) -> Bool {
++        codex?.restore(position, read: read) ?? false
++    }
++
++    mutating func consumeCodex(_ bytes: UnsafeRawBufferPointer, offset: Int64, deduper: inout Deduper, emit: (ResponseUpsert) -> Void) {
++        codex?.consumeAt(offset, bytes: bytes, deduper: &deduper, emit: emit)
++    }
++
+     var state: AgentState {
+         codex?.state ?? claude?.state ?? dsh?.state ?? gemini?.state ?? omp?.state ?? workbuddy?.state ?? kimi?.state ?? grokBuild?.state ?? pi?.state ?? droid?.state ?? commandCode?.state ?? antigravity!.state
+     }
+@@ -226,6 +239,7 @@ struct TranscriptParser: Sendable {
          case .codex: .codex(CodexLineExtractor.extract(bytes))
          case .claude, .qoderCli: .claude(ClaudeLineExtractor.extract(bytes))
          case .dsh: .dsh(DshLineExtractor.extract(bytes))
@@ -459,7 +1864,22 @@ index 390f121..6a70830 100644
          case .gemini:
              .gemini(gemini?.isDocument == true ? GeminiLineExtractor.extractDocument(bytes) : GeminiLineExtractor.extract(bytes))
          case .omp: .omp(OmpLineExtractor.extract(bytes))
-@@ -453,6 +457,12 @@ enum TranscriptDecoder {
+@@ -295,12 +309,13 @@ struct TranscriptParser: Sendable {
+     mutating func consume(
+         rawLine bytes: UnsafeRawBufferPointer,
+         offset: Int64 = 0,
++        includeTools: Bool = true,
+         deduper: inout Deduper,
+         emit: (ResponseUpsert) -> Void,
+         onToolResult: (ToolCompletion) -> Void = { _ in }
+     ) {
+         guard let line = decode(bytes, offset: offset) else { return }
+-        let tools = ToolEventExtractor.reads(family) ? ToolEventExtractor.events(family, bytes) : []
++        let tools = includeTools && ToolEventExtractor.reads(family) ? ToolEventExtractor.events(family, bytes) : []
+         consume(line, tools: tools, deduper: &deduper, emit: emit)
+         drainToolCompletions(onToolResult)
+     }
+@@ -453,6 +468,12 @@ enum TranscriptDecoder {
              return extract(ClaudeLineExtractor.extract, reader: &reader, family: family, tools: readsTools, wrap: DecodedLines.claude)
          case .dsh:
              return extract(DshLineExtractor.extract, reader: &reader, family: family, tools: false, wrap: DecodedLines.dsh)

@@ -1,7 +1,7 @@
 import AgentSpeedCore
 import AppKit
 
-// Render only synthetic data, never live processes, transcripts, services or CLI output.
+// Render only synthetic data, never live processes, transcripts or CLI output.
 @MainActor extension HubApp {
     /// Render to a standard space and export only pixels, palette and standard color chunks.
     /// Never embed the screen's ICC profile, EXIF, text or local creation timestamps.
@@ -30,6 +30,7 @@ import AppKit
     }
 
     func startReview() {
+        dashboard.openDetails = nil  // Drive legacy routes in place separately from the standalone window.
         let dir = URL(fileURLWithPath: CommandLine.arguments.last!, isDirectory: true)
         let view = dashboard.view
         panel.appearance = NSAppearance(named: .aqua)
@@ -61,9 +62,10 @@ import AppKit
         precondition(MenuGraphic.columns(hw, activity).count == 3)
         capture("first-start")
         let firstHeight = dashboard.preferredContentSize.height
-        precondition(!Pref.watch.defaultValue && !Pref.autoAgy.defaultValue && LocalServices.selected.isEmpty)
+        precondition(!Pref.watch.defaultValue && !Pref.autoAgy.defaultValue)
 
-        let sample = Calendar.current.startOfDay(for: Date()).addingTimeInterval(9 * 3600 + 41 * 60)
+        let sample = min(
+            Date(), Calendar.current.startOfDay(for: Date()).addingTimeInterval(9 * 3600 + 41 * 60))
         let later = sample.addingTimeInterval(3 * 86400)
         activity.previewEnabled = true
         activity.started = true
@@ -97,6 +99,34 @@ import AppKit
                 Limit(minutes: 10080, used: 38, reset: later.addingTimeInterval(86400)),
                 Limit(minutes: 300, used: 15, reset: sample.addingTimeInterval(86400 + 7200)),
             ], direct: true)
+        hw.trend = (0...60).map { i in
+            let cpu = 23 + Int(sin(Double(i) * 0.43) * 12) + ((i * 3571) % 13) + (i % 21 == 6 ? 23 : 0)
+            return (sample.addingTimeInterval(Double(i - 60)), i == 60 ? 23 : cpu, 49 + i / 20)
+        }
+        dashboard.sys = hw
+        let now = Date()
+        for i in 0...60 {
+            let codex = 46 + (i % 15) + 6 * (i % 4)
+            let gemini = 32 + Int(sin(Double(i) * 0.6) * 9)
+            activity.rateHistory.record(
+                at: now.addingTimeInterval(Double(i - 60)),
+                rates: [
+                    .codex: i == 60 ? 46 : Double(codex), .antigravity: i == 60 ? 32 : Double(gemini),
+                ])
+        }
+        activity.snapshotDate = now
+        verifyStateFixes()
+        verifySourceSelections { name, v in
+            v.layoutSubtreeIfNeeded()
+            let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+            v.effectiveAppearance.performAsCurrentDrawingAppearance { v.cacheDisplay(in: v.bounds, to: rep) }
+            try! self.previewPNG(rep).write(to: dir.appendingPathComponent(name + ".png"))
+        }
+        verifySixSources(capture)
+        verifyThemes { name, bitmap in
+            try! self.previewPNG(bitmap).write(to: dir.appendingPathComponent(name + ".png"))
+        }
+        panel.appearance = NSAppearance(named: .aqua)
         for page in Page.allCases {
             dashboard.render(page)
             capture(page == .home ? "overview" : String(describing: page))
@@ -162,7 +192,8 @@ import AppKit
             _ = view.scrollToVisible(NSRect(x: 0, y: view.bounds.maxY - 10, width: 20, height: 10))
             precondition(view.visibleRect.maxY >= view.bounds.maxY - 1)
             panel.setContentSize(fitPanel(in: NSRect(x: 0, y: 0, width: 1440, height: 795)))
-            precondition(view.visibleRect.minY == 0 && view.visibleRect.height == view.bounds.height)
+            precondition(
+                view.visibleRect.minY == 0 && view.visibleRect.height == min(785, view.bounds.height))
             capture("dark-" + String(describing: page))
         }
         let original = activity.sources
@@ -179,8 +210,36 @@ import AppKit
         dashboard.home()
         precondition(first === view.subviews.first)
         precondition(!activity.monitor.isRunning && !activity.refreshing && !activity.agyBusy)
-        print("UI passed: synthetic data, AI off/on, 6 pages, dark mode, RAM, menu and fan placement.")
-        NSApp.terminate(nil)
+        print("UI passed: synthetic data, AI off/on, 7 pages, dark mode, RAM, menu and fan placement.")
+        verifyReleasedWindows()
+    }
+
+    /// AppKit can retain newly laid-out views until the current event has finished.
+    /// Test after returning to the real run loop, never inside the render call.
+    private func verifyReleasedWindows() {
+        let probes = Page.allCases.map { route -> ReleasedWindow in
+            let page = Dashboard(Activity())
+            let window = DetailWindow(page: page, screen: NSScreen.main)
+            let probe = ReleasedWindow()
+            probe.window = window
+            probe.page = page
+            probe.data = page.activity
+            window.open(route)
+            window.close()
+            return probe
+        }
+        let end = ProcessInfo.processInfo.systemUptime + 2
+        @MainActor func checkRelease() {
+            if probes.allSatisfy({ $0.isReleased }) {
+                print("PASS all seven closed detail windows, controllers and data stores released")
+                NSApp.terminate(nil)
+                return
+            }
+            precondition(
+                ProcessInfo.processInfo.systemUptime < end, "Closed detail controllers still retained")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { checkRelease() }
+        }
+        DispatchQueue.main.async { checkRelease() }
     }
 
     private func verifyUsage(_ capture: (String) -> Void) {
@@ -210,7 +269,8 @@ import AppKit
         activity.sources[0] = SourceLine(kind: .codex, note: "已完成", totals: demo)
         activity.sum = demo
         dashboard.refresh()
-        precondition(has("4.51 亿") && has("88.88 万") && has("1,234") && has("4.5 亿 Token") && has("675 万 Token"))
+        precondition(
+            has("4.51 亿") && has("88.88 万") && has("1,234") && has("4.5 亿 Token") && has("675 万 Token"))
         precondition(has("98.50%") && has("1.50%") && has("暂无记录"))
         setMode(true)
         precondition(
@@ -252,4 +312,117 @@ import AppKit
 
         print("Usage totals, cache, exact toggle, zero, partial, invalid, loading and paused states passed.")
     }
+}
+
+@MainActor extension HubApp {
+    private func verifySourceSelections(_ capture: (String, NSView) -> Void) {
+        let original = SourceSelection.all
+        let picker = SourcePicker(original, quota: .codexSession)
+        let switches = picker.subviews.compactMap { $0 as? SegmentSwitch }
+        precondition(switches.count == 6)
+        var applicable = true
+        picker.changed = { applicable = $0 }
+        for control in switches {
+            control.state = .off
+            control.changed(false)
+        }
+        precondition(!applicable && picker.selection.groups.isEmpty && original.groups.count == 6)
+        for i in [0, 1, 4] {
+            switches[i].state = .on
+            switches[i].changed(true)
+        }
+        precondition(picker.selection == SourceSelection([.codex, .antigravity, .claudeCode]) && applicable)
+        let card = Surface(
+            NSRect(x: 0, y: 0, width: 374, height: picker.frame.height + 18), Palette.paper, 18)
+        card.appearance = NSAppearance(named: .aqua)
+        card.addSubview(picker)
+        picker.setFrameOrigin(NSPoint(x: 18, y: 9))
+        capture("source-picker", card)
+
+        let a = Activity()
+        a.previewEnabled = true
+        a.quotaChoice = .codexSession
+        let d = Dashboard(a)
+        d.sys = dashboard.sys
+        let n = SourceKind.hubList.count
+        for mask in 1..<(1 << n) {
+            autoreleasepool {
+                let sources = SourceKind.hubList.enumerated().compactMap { index, kind in
+                    mask & (1 << index) != 0 ? kind : nil
+                }
+                let selected = SourceSelection(Set(sources))
+                let count = sources.count
+                a.setSources(selected)
+                d.weekReader.reset()
+                precondition(!a.monitor.isRunning && a.config.enabledSources == selected.monitored)
+                precondition(a.selection == selected && a.sources.map(\.kind) == sources)
+                precondition(
+                    a.quotaChoice == .codexSession && a.menuQuotaText.isEmpty == !sources.contains(.codex))
+                precondition(selected.allows(.claudeDesktop) == sources.contains(.claudeCode))
+                a.started = true
+                a.sources = sources.map { SourceLine(kind: $0, note: "空闲") }
+                d.home()
+                let mainCount = selected.primary.count
+                let fixed = min(2 - mainCount, selected.secondary.count)
+                precondition(
+                    d.view.frame.height == Page.instrumentHeight + Page.aiHeight(fixed, primary: mainCount)
+                        + Page.actions)
+                a.totalRate = Double(count * 12)
+                a.sources = sources.map { SourceLine(kind: $0, active: true, rate: "12", note: "生成中") }
+                a.rateHistory.record(
+                    at: Date(), rates: Dictionary(uniqueKeysWithValues: sources.map { ($0, 12.0) }))
+                a.headline = Array(a.sources.prefix(2))
+                d.refresh()
+                precondition(d.view.frame.height <= 685)
+                for page in [Page.accounts, .agents, .usage, .week, .prefs] {
+                    d.navigate(to: page)
+                    let view = d.view
+                    let children = view.subviews + view.subviews.flatMap(\.subviews)
+                    precondition(view.frame.height == page.height(for: count))
+                    precondition(view.subviews.allSatisfy { $0.frame.maxY <= view.bounds.height + 1 })
+                    if page == .accounts {
+                        let pins = children.filter {
+                            $0.identifier?.rawValue.hasPrefix("account.pin.") == true
+                        }
+                        precondition(pins.count == count)
+                    }
+                    if page == .agents { precondition(children.filter { $0 is TrendLine }.count == count) }
+                    if page == .week {
+                        let choice = children.compactMap { $0 as? NSPopUpButton }.first!
+                        precondition(choice.numberOfItems == count + 1)
+                    }
+                    if page == .prefs {
+                        let options = children.compactMap { $0 as? NSPopUpButton }.first!
+                        let ag = children.compactMap { $0 as? SegmentSwitch }.first {
+                            $0.identifier?.rawValue == "pref.autoAgy"
+                        }!
+                        precondition(ag.isEnabled == selected.allows(.antigravity))
+                        for (i, pick) in BarQuota.allCases.enumerated() {
+                            precondition(options.item(at: i)?.isEnabled == selected.allowsQuota(pick))
+                        }
+                    }
+                    if mask == 4 && (page == .usage || page == .agents || page == .accounts) {
+                        capture("single-" + String(describing: page), view)
+                    }
+                }
+            }
+        }
+        a.setSources(SourceSelection([.gemini]))
+        a.requestReading(.deepseek, confirmed: true, key: "")
+        a.requestReading(.claudeCode)
+        a.requestReading(.grokBuild)
+        precondition(!a.checking(.deepseek) && a.extraErrors[.deepseek] == nil)
+        precondition(!a.checking(.claudeCode) && !a.checking(.grokBuild))
+        precondition(!a.canRefresh(.antigravity, at: Date()) && !a.canRefresh(.codex, at: Date()))
+        print(
+            "PASS all 63 nonempty selections: monitor, pins, home, agents, quota cards, usage, week, settings"
+        )
+    }
+}
+
+@MainActor private final class ReleasedWindow {
+    weak var window: DetailWindow?
+    weak var page: Dashboard?
+    weak var data: Activity?
+    var isReleased: Bool { window == nil && page == nil && data == nil }
 }

@@ -52,7 +52,13 @@ struct Column: Equatable {
             let quota = activity.menuQuotaText
             let top = Pref.aiBar.value ? "AI " + activity.compact : ""
             if !top.isEmpty || !quota.isEmpty {
-                a.append(Column(.ai, top, quota, quota.hasPrefix("Codex 5h") ? 126 : 109))
+                a.append(
+                    Column(
+                        .ai, top, quota,
+                        (activity.quotaChoice == .codexSession
+                            || (activity.quotaChoice == .codex && activity.menuLimit?.isWeek == false)
+                            || quota.hasPrefix("Claude") || quota.hasPrefix("DS "))
+                            ? 132 : 109))
             }
         }
         return a
@@ -147,7 +153,7 @@ struct Column: Equatable {
 
     static func image(_ values: [Column]) -> NSImage? {
         if values.isEmpty {
-            return NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "状态中心")
+            return HubMark.image(Palette.theme, side: 20, template: true)
         }
         let w = values.reduce(0) { $0 + $1.width }
         let image = NSImage(size: NSSize(width: w, height: height), flipped: true) { _ in
@@ -238,6 +244,7 @@ struct Column: Equatable {
             contentRect: card.bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
             defer: false)
         contentView = card
+        appearance = AppearanceSettings.shared.mode.appearance
         isReleasedWhenClosed = false
         isOpaque = false
         backgroundColor = .clear
@@ -246,10 +253,9 @@ struct Column: Equatable {
         hidesOnDeactivate = false
         isMovableByWindowBackground = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        card.addSubview(
-            IconTile(
-                NSRect(x: 9, y: 13, width: 28, height: 28), symbol: "waveform.path.ecg", color: Palette.accent
-            ))
+        let mark = NSImageView(frame: NSRect(x: 9, y: 13, width: 28, height: 28))
+        mark.image = HubMark.image(Palette.theme, side: 28)
+        card.addSubview(mark)
         card.button(7, 9, 32, 36, "", nil, Palette.accent, help: "打开状态中心", open)
         card.button(135, 3, 25, 23, "", "xmark", Palette.muted, help: "隐藏悬浮窗", hide)
         card.toolTip = "拖动移动，点左侧图标打开总览"

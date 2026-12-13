@@ -301,8 +301,10 @@ final class MonitorCore: RemoteFeedSink, @unchecked Sendable {
         guard let session, isLive else { return }
         let began = Clock.monotonicMs()
         if session.readDirtyDatabases() { observe(began) }
+        if session.needsUsageRebuild { return restart() }
         let now = Date()
         let todayStartMs = Self.todayStartMs(for: now)
+        if session.dayBoundaryChanged(todayStartMs) { return restart() }
         let requested = subsets.withLock { $0 }
         let (output, events) = session.advance(
             nowMs: Clock.milliseconds(now), todayStartMs: todayStartMs, emitsEvents: true, subsets: requested

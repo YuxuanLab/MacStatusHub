@@ -34,7 +34,10 @@ struct GrokBuildParser: Sendable {
     static func stat(_ path: String) -> FileStat? {
         guard var stat = FileStat.lstat(path), stat.isRegularFile else { return nil }
         let summary = ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent("summary.json")
-        if let metadata = FileStat.lstat(summary), metadata.isRegularFile { stat.modifiedNs = max(stat.modifiedNs, metadata.modifiedNs) }
+        if let metadata = FileStat.lstat(summary), metadata.isRegularFile {
+            stat.modifiedNs = max(stat.modifiedNs, metadata.modifiedNs)
+            stat.changedNs = max(stat.changedNs, metadata.changedNs)
+        }
         return stat
     }
 

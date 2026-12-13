@@ -23,6 +23,7 @@ struct CompressedStreamReader: Sendable {
     mutating func read(
         onReset: () -> Void,
         onMalformed: () -> Void,
+        compactCodexStrings: Bool = false,
         onLine: (UnsafeRawBufferPointer) -> Void
     ) -> FileTailer.ReadResult {
         var result = FileTailer.ReadResult()
@@ -69,6 +70,7 @@ struct CompressedStreamReader: Sendable {
         let output = UnsafeMutableRawBufferPointer.allocate(byteCount: outputSize, alignment: 16)
         defer { output.deallocate() }
         var lines = LineSplitter(maxLineBytes: maxLineBytes)
+        lines.compactCodexStrings = compactCodexStrings
         var offset: Int64 = 0
         var frameOpen = false
         reading: while offset < stat.size {
@@ -101,6 +103,7 @@ struct CompressedStreamReader: Sendable {
         }
         // The stream ended inside a frame: truncated.
         if frameOpen, !result.failed { onMalformed() }
+        if lines.oversizedLines > 0 { result.oversized = true }
         return result
     }
 }

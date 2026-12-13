@@ -51,4 +51,7 @@ secrets.*
 !docs/menu.png
 !docs/overview-dark.png
 !docs/usage.png
+!docs/accounts.png
+!docs/sources.png
+!docs/week.png
 __pycache__/

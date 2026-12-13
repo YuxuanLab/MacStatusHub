@@ -1,35 +1,6 @@
 import AgentSpeedCore
 import AppKit
 
-@MainActor enum Palette {
-    static let paper = pick(0xFFFFFF, 0x1C2029)
-    static let ink = pick(0x182337, 0xEFF3FC)
-    static let subtle = NSColor.secondaryLabelColor
-    static func pick(_ light: UInt32, _ dark: UInt32) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let x = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-            return NSColor(
-                srgbRed: CGFloat((x >> 16) & 255) / 255, green: CGFloat((x >> 8) & 255) / 255,
-                blue: CGFloat(x & 255) / 255, alpha: 1)
-        }
-    }
-    static let bg = pick(0xF0F3F7, 0x141A24)
-    static let card = pick(0xFFFFFF, 0x232A37)
-    static let good = pick(0x087654, 0x63DDB1)
-    static let muted = pick(0x59677B, 0xB5C1D4)
-    static let amber = pick(0xA85D00, 0xFFC568)
-    static let line = pick(0xDDE4ED, 0x37424F)
-    static let accent = pick(0x1664C9, 0x86BCFF)
-    static let violet = pick(0x7042C6, 0xC4ABFF)
-    static func color(_ kind: SourceKind) -> NSColor {
-        switch kind {
-        case .codex: return accent
-        case .antigravity: return violet
-        case .deepseek: return good
-        default: return muted
-        }
-    }
-}
 @MainActor class Surface: NSView {
     var fill: NSColor
     var corner: CGFloat
@@ -176,7 +147,7 @@ import AppKit
                 if let prev, time.timeIntervalSince(prev) < 5 { path.line(to: pt) } else { path.move(to: pt) }
                 prev = time
             }
-            (isCPU ? Palette.good : Palette.accent).setStroke()
+            (isCPU ? Palette.cpu : Palette.ram).setStroke()
             path.stroke()
         }
     }

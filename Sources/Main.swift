@@ -4,6 +4,26 @@ import AppKit
 @main @MainActor enum Start {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        if let verb = CommandLine.arguments.dropFirst().first,
+            ["--usage-week", "--rebuild-week"].contains(verb)
+        {
+            let args = CommandLine.arguments
+            let selection: SourceSelection
+            if args.count == 2 {
+                selection = .current
+            } else if args.count == 3, let selected = SourceSelection.worker(args[2]) {
+                selection = selected
+            } else {
+                exit(2)
+            }
+            var config = HubInputs.configuration(selection)
+            config.rebuildUsageCache = verb == "--rebuild-week"
+            if let directory = config.usageCacheDirectory { UsageCache.expireOldFiles(directory) }
+            let snapshot = WeekSummary.scan(configuration: config)
+            guard let output = try? JSONEncoder().encode(snapshot) else { exit(1) }
+            FileHandle.standardOutput.write(output)
+            return
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = HubApp()
@@ -21,10 +41,11 @@ import AppKit
     lazy var dashboard = Dashboard(activity)
     lazy var panel = HubPanel(size: NSSize(width: Page.width, height: Page.home.height))
     private let viewport = NSScrollView()
+    private(set) var details: DetailWindow?
     private var mini: MiniWindow?
     private var bar: NSStatusItem?
     private var columns: [Column]?
-    private var globalClick: Any?
+    private let panelClicks = PanelClicks()
     private var suspended = false
     private var mustCompact = false
     private var lastLeft: CGFloat?
@@ -33,6 +54,8 @@ import AppKit
     private var lastTip = ""
     private var lastMenuUpdate = 0.0
     private var printingAI = false
+    private var pressureWarning = false
+    private var releaseCheckDue = 0.0
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if !CHECKS
             if let id = Bundle.main.bundleIdentifier,
@@ -45,15 +68,16 @@ import AppKit
                 return
             }
         #endif
-        dashboard.resized = { [weak self] page in
+        dashboard.resized = { [weak self] _ in
             guard let self else { return }
             if self.panel.isVisible {
                 self.position()
-                self.sampler.mode(open: true, details: page == .mac)
+                self.updateSampling()
             }
         }
         dashboard.closePanel = { [weak self] in self?.dismiss() }
         dashboard.change = { [weak self] key, value in self?.preference(key, value) }
+        dashboard.changeSources = { [weak self] selection in self?.setSources(selection) }
         dashboard.quotaSelection = { [weak self] pick, used in self?.changeQuota(pick, used: used) }
         // Publish the newest AI result to an open view. A closed menu consumes the
         // same result on the next hardware tick rather than scheduling a second redraw.
@@ -69,6 +93,7 @@ import AppKit
                 }
             }
             if self.panel.isVisible { self.dashboard.refresh() }
+            if let details = self.details, details.showing { details.page.refresh() }
             if self.mini != nil { self.mini?.update(self.dashboard.sys, self.activity) }
         }
         panel.dismissed = { [weak self] in self?.dismiss() }
@@ -79,17 +104,19 @@ import AppKit
         viewport.documentView = dashboard.view
         panel.contentView = viewport
         if let v = dashboard.view as? Surface { v.corner = 21 }
+        configureDesign()
         dashboard.home()
-        #if CHECKS
-            // Documentation builds must never sample a developer's computer or accounts.
-            startReview()
-        #else
+        #if !CHECKS || PERSONAL
             if Pref.watch.value { activity.start() } else { activity.stop() }
             sampler.start()
+        #endif
+        #if CHECKS
+            startReview()
+        #else
             createItem()
             apply()
             syncMini()
-            // Automatic reports require both local monitoring and a separate opt-in.
+            // Preload once; no persistent agy process. Do not query on every panel redraw.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 self?.activity.updateGeminiIfDue(visible: true)
             }
@@ -109,6 +136,74 @@ import AppKit
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in self?.adaptWidth() }
         #endif
     }
+    private func configureDesign() {
+        let settings = AppearanceSettings.shared
+        panel.appearance = settings.mode.appearance
+        NSApp.applicationIconImage = HubMark.image(settings.theme, side: 128)
+        settings.didChange = { [weak self] layoutChanged in
+            guard let self else { return }
+            let settings = AppearanceSettings.shared
+            self.panel.appearance = settings.mode.appearance
+            self.details?.updateLook(layoutChanged)
+            self.mini?.appearance = settings.mode.appearance
+            guard layoutChanged else { return }
+            NSApp.applicationIconImage = HubMark.image(settings.theme, side: 128)
+            self.dashboard.render(self.dashboard.route)
+            if let old = self.mini {
+                let origin = old.frame.origin
+                old.orderOut(nil)
+                self.mini = nil
+                self.syncMini()
+                self.mini?.setFrameOrigin(origin)
+            }
+            // Only the compact, monochrome status mark varies between designs.
+            if self.columns?.isEmpty == true {
+                self.columns = nil
+                self.apply(immediate: true)
+            }
+        }
+        dashboard.openDetails = { [weak self] page in self?.openDetails(page) }
+    }
+
+    func openDetails(_ page: Page) {
+        guard !suspended else { return }
+        if details == nil {
+            let content = Dashboard(activity)
+            content.weekReader = dashboard.weekReader
+            content.releases = dashboard.releases
+            content.change = dashboard.change
+            content.changeSources = dashboard.changeSources
+            content.quotaSelection = dashboard.quotaSelection
+            let win = DetailWindow(page: content, screen: panelScreen ?? NSScreen.main)
+            content.closePanel = { [weak win] in win?.close() }
+            content.returnToHub = { [weak self, weak win] in
+                win?.close()
+                self?.showPanel()
+            }
+            win.visibilityChanged = { [weak self] in self?.updateSampling() }
+            win.onClose = { [weak self] in
+                self?.details = nil
+                self?.updateSampling()
+            }
+            details = win
+        }
+        dismiss()
+        details?.page.sys = dashboard.sys
+        details?.open(page)
+        if page == .accounts { activity.refreshVisibleCaches(accountsOpen: true) }
+    }
+
+    private func updateSampling() {
+        guard !suspended else { return }
+        #if !CHECKS || PERSONAL
+            let visible = details?.showing == true
+            let route = visible ? details?.page.route : nil
+            sampler.mode(
+                open: panel.isVisible || route == .mac || route == .agents,
+                details: route == .mac || (panel.isVisible && dashboard.route == .mac))
+        #endif
+    }
+
     private func createItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.autosaveName = "MacStatusHubBar"
@@ -118,18 +213,38 @@ import AppKit
             b.toolTip = "状态中心 · 点击查看总览，右键打开菜单"
             b.target = self
             b.action = #selector(itemClicked(_:))
-            b.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            b.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
         bar = item
     }
+    private func setSources(_ selection: SourceSelection) {
+        guard selection != activity.selection, !selection.groups.isEmpty else { return }
+        dashboard.weekReader.reset()
+        activity.dayGuard.flush()
+        UsageCache.clear()
+        selection.save(to: .standard)
+        activity.setSources(selection)
+        if Pref.watch.value && !suspended && !activity.enabled { activity.start() }
+        printingAI = false
+        sampler.setLiveAI(false)
+        dashboard.home()
+        if let details { details.page.refresh() }
+        mustCompact = false
+        apply(immediate: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.adaptWidth() }
+    }
+
     func preference(_ key: Pref, _ enabled: Bool) {
         key.set(enabled)
+        if key == .autoCheck { if enabled { dashboard.releases.check() } else { dashboard.releases.stop() } }
         if key == .watch {
+            dashboard.weekReader.reset()
             if enabled && !suspended {
                 activity.start()
                 activity.updateGeminiIfDue(visible: true)
             } else {
                 activity.stop()
+                if !enabled { UsageCache.clear() }
                 printingAI = false
                 sampler.setLiveAI(false)
             }
@@ -160,13 +275,25 @@ import AppKit
         if suspended { return }
         let tick = ProcessInfo.processInfo.systemUptime
         let sys = dashboard.sys
-        activity.updateGeminiIfDue(visible: panel.isVisible)
+        #if !CHECKS
+            if tick >= releaseCheckDue {
+                releaseCheckDue = tick + 1800
+                dashboard.releases.check()
+            }
+        #endif
+        activity.updateGeminiIfDue(visible: panel.isVisible || details?.showing == true)
+        activity.refreshVisibleCaches(
+            accountsOpen: details?.showing == true && details?.page.route == .accounts)
         if let button = bar?.button, immediate || tick - lastMenuUpdate > 1.70 {
             lastMenuUpdate = tick
             let next = mustCompact ? [] : MenuGraphic.columns(sys, activity)
-            if columns != next {
+            let warn = sys.pressureAlert.active && Pref.memoryAlert.value
+            if columns != next || warn != pressureWarning {
                 columns = next
-                button.image = MenuGraphic.image(next)
+                pressureWarning = warn
+                button.toolTip = warn ? "内存压力持续偏高 · 点开总览，再点顶部查看占用分析" : "状态中心 · 点击查看总览，右键打开菜单"
+                let graphic = MenuGraphic.image(next)
+                button.image = warn ? graphic.map(WarningBadge.add) : graphic
                 if let width = button.image?.size.width {
                     let target = ceil(width) + 10
                     if bar?.length != target { bar?.length = target }
@@ -181,6 +308,10 @@ import AppKit
                 lastTip = tip
             }
         }
+        if let details, details.showing {
+            details.page.sys = sys
+            details.page.refresh()
+        }
         mini?.update(sys, activity)
         if panel.isVisible { dashboard.refresh() }
     }
@@ -193,7 +324,7 @@ import AppKit
             let label = NSMenuItem(title: "菜单栏额度", action: nil, keyEquivalent: "")
             label.isEnabled = false
             menu.addItem(label)
-            for choice in BarQuota.allCases {
+            for choice in BarQuota.allCases where activity.selection.allowsQuota(choice) {
                 let item = NSMenuItem(
                     title: choice.title, action: #selector(switchSource(_:)), keyEquivalent: "")
                 item.representedObject = choice.rawValue
@@ -213,13 +344,14 @@ import AppKit
                 menu.addItem(item)
             }
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 5), in: sender)
-        } else if panel.isVisible {
-            dismiss()
-        } else {
+        } else if panelClicks.shouldOpen(visible: panel.isVisible, event: NSApp.currentEvent) {
             showPanel()
+        } else {
+            dismiss()
         }
     }
     func changeQuota(_ option: BarQuota, used: Bool) {
+        guard activity.selection.allowsQuota(option) else { return }
         activity.select(option, used: used)
         mustCompact = false
         apply(immediate: true)
@@ -230,10 +362,7 @@ import AppKit
             changeQuota(choice, used: activity.showUsed)
         }
     }
-    @objc func showPrefs() {
-        showPanel()
-        dashboard.go(.prefs)
-    }
+    @objc func showPrefs() { openDetails(.prefs) }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func showPanel() {
         guard !suspended else { return }
@@ -256,16 +385,10 @@ import AppKit
         position()
         panel.makeKeyAndOrderFront(nil)
         activity.updateGeminiIfDue(visible: true)
-        sampler.mode(open: true, details: false)
-        if globalClick == nil {
-            globalClick = NSEvent.addGlobalMonitorForEvents(matching: [
-                .leftMouseDown, .rightMouseDown, .otherMouseDown,
-            ]) { [weak self] _ in
-                DispatchQueue.main.async { self?.dismiss() }
-            }
-        }
+        updateSampling()
+        panelClicks.watch(panel, button: bar?.button) { [weak self] in self?.dismiss() }
     }
-    // Preserve legibility and access to the bottom controls on short screens.
+    // Only short displays need a scroll bar. Preserve the larger type in both layouts.
     func fitPanel(in frame: NSRect) -> NSSize {
         let preferred = dashboard.preferredContentSize
         let height = min(preferred.height, frame.height - 10)
@@ -282,13 +405,10 @@ import AppKit
         panel.invalidateShadow()
     }
     func dismiss() {
-        guard panel.isVisible || globalClick != nil else { return }
+        guard panel.isVisible || panelClicks.watching else { return }
+        panelClicks.stop()
         panel.orderOut(nil)
-        if let globalClick {
-            NSEvent.removeMonitor(globalClick)
-            self.globalClick = nil
-        }
-        sampler.mode(open: false, details: false)
+        updateSampling()
     }
     private func adaptWidth() {
         guard let w = bar?.button?.window, !Pref.compact.value, !mustCompact else { return }
@@ -302,6 +422,7 @@ import AppKit
     }
     @objc func sleepNow() {
         dismiss()
+        dashboard.weekReader.reset()
         suspended = true
         printingAI = false
         sampler.stop()
@@ -310,7 +431,10 @@ import AppKit
     }
     @objc func wakeNow() {
         suspended = false
+        releaseCheckDue = 0
+        dashboard.sys = Computer()
         sampler.start()
+        updateSampling()
         if Pref.watch.value { activity.start() }
         syncMini()
         apply(immediate: true)
@@ -326,11 +450,15 @@ import AppKit
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.adaptWidth() }
     }
+    func applicationDidResignActive(_ notification: Notification) {
+        details?.level = .normal
+    }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !panel.isVisible { showPanel() }
         return true
     }
     func applicationWillTerminate(_ notification: Notification) {
+        activity.dayGuard.flush()
         dismiss()
         mini?.orderOut(nil)
         activity.stop()

@@ -103,6 +103,23 @@ struct TranscriptReader: Sendable {
         return plain!.read(onReset: onReset, onLine: onLine)
     }
 
+    var completeOffset: Int64? { plain?.completeOffset }
+
+    /// Used for Codex token monitoring without raw tool analysis.
+    mutating func readCodexUsage(
+        onReset: () -> Void = {},
+        onMalformed: () -> Void,
+        onLine: (UnsafeRawBufferPointer, Int64) -> Void
+    ) -> FileTailer.ReadResult {
+        if plain != nil {
+            return plain!.read(onReset: onReset, compactCodexStrings: true, onLineAt: onLine)
+        }
+        if compressed != nil {
+            return compressed!.read(onReset: onReset, onMalformed: onMalformed, compactCodexStrings: true) { onLine($0, -1) }
+        }
+        return read(onReset: onReset, onMalformed: onMalformed) { onLine($0, -1) }
+    }
+
     /// Reads every complete line appended to a plain JSONL file since the last call, with each line's byte offset
     /// (Factory Droid's weights, METRICS 4.16). Other formats have no byte offsets and are not read this way.
     mutating func read(onReset: () -> Void = {}, onLineAt: (UnsafeRawBufferPointer, Int64) -> Void) -> FileTailer.ReadResult {

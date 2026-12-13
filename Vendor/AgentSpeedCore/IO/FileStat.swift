@@ -12,6 +12,7 @@ struct FileStat: Equatable, Sendable {
     var identity: FileIdentity
     var size: Int64
     var modifiedNs: Int64
+    var changedNs: Int64 = 0
     var isRegularFile: Bool
     var isDirectory: Bool
 
@@ -34,6 +35,7 @@ struct FileStat: Equatable, Sendable {
             isRegularFile: type == S_IFREG,
             isDirectory: type == S_IFDIR
         )
+        changedNs = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
     }
 
     /// Stats a path without following a final symlink.
@@ -57,6 +59,7 @@ struct FileStat: Equatable, Sendable {
         if let wal = lstat(path + "-wal"), wal.isRegularFile {
             stat.size += wal.size
             stat.modifiedNs = max(stat.modifiedNs, wal.modifiedNs)
+            stat.changedNs = max(stat.changedNs, wal.changedNs)
         }
         return stat
     }

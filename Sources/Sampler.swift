@@ -7,7 +7,7 @@ struct RankValue {
     var percent: Double = 0
 }
 struct Computer {
-    #if CHECKS
+    #if CHECKS && !PERSONAL
         static let hardware = "Apple Silicon   ·   24 GB"
     #else
         static let hardware: String = {
@@ -33,6 +33,8 @@ struct Computer {
     var swapAge = 0
     var ranks: [RankValue] = []
     var rankReady = false
+    var report = ProcessWatch.Report()
+    var pressureAlert = PressureAlert()
     var trend: [(Date, Int, Int)] = []
     var pressure: String {
         switch levels.pressure {
@@ -184,6 +186,7 @@ final class Sampler: @unchecked Sendable {
     private var data = Computer()
     private var links = Links()
     private var ranking = Ranking()
+    private var processWatch = ProcessWatch()
     private var lastTemp = -100.0, lastMem = -100.0, lastTick = -100.0
     private var swapSeries = [(Double, UInt64)]()
     private var open = false, details = false, liveAI = false
@@ -207,6 +210,9 @@ final class Sampler: @unchecked Sendable {
             links = Links()
             ranking = Ranking()
             liveAI = false
+            open = false
+            details = false
+            processWatch = ProcessWatch()
             data = Computer()
             swapSeries = []
             lastTemp = -100
@@ -220,14 +226,17 @@ final class Sampler: @unchecked Sendable {
     }
     func mode(open: Bool, details: Bool) {
         queue.async { [self] in
+            guard self.open != open || self.details != details else { return }
             self.open = open
             self.details = details
             if !details {
                 ranking = Ranking()
                 data.ranks = []
                 data.rankReady = false
+                processWatch = ProcessWatch()
+                data.report = .init()
             }
-            if details || open { tick(force: true) }
+            if timer != nil && (details || open) { tick(force: true) }
         }
     }
     private func tick(force: Bool = false) {
@@ -248,6 +257,7 @@ final class Sampler: @unchecked Sendable {
             data.memory = system.memory()
             data.levels = readMemoryDetails()
             lastMem = t
+            data.pressureAlert.update(data.levels.pressure, at: t)
             let bytes = data.levels.swapOut
             if bytes != .max {
                 if let last = swapSeries.last, bytes < last.1 { swapSeries = [] }
@@ -268,6 +278,7 @@ final class Sampler: @unchecked Sendable {
         }
         if details && (ranking.last == nil || t - ranking.stamp >= (data.rankReady ? 2.6 : 0.65)) {
             (data.ranks, data.rankReady) = ranking.read(t)
+            data.report = processWatch.sample(data.ranks, at: t, hasCPU: data.rankReady)
         }
         let now = Date()
         if let cpu = data.busy, let memory = data.memory,

@@ -3,7 +3,9 @@ import Foundation
 
 /// Reads complete lines appended to one file (METRICS 5). Read-only, never follows symlinks.
 struct FileTailer: Sendable {
-    static let defaultMaxLineBytes = 32 << 20
+    // Raw multi-megabyte lines outside the projected Codex path still need
+    // an allocation ceiling. A miss is reported as incomplete in every reader.
+    static let defaultMaxLineBytes = 64 << 20
     static let chunkBytes = 4 << 20
     /// Files larger than this are seeded from their last `tailWindowBytes` only.
     static let largeFileBytes: Int64 = 256 << 20
@@ -39,6 +41,7 @@ struct FileTailer: Sendable {
 
     var maxLineBytes: Int { lines.maxLineBytes }
     var oversizedLines: Int { lines.oversizedLines }
+    var completeOffset: Int64 { offset - Int64(lines.originalLength) }
 
     init(path: String, start: Start = .beginning, maxLineBytes: Int = FileTailer.defaultMaxLineBytes) {
         self.path = path
@@ -60,6 +63,7 @@ struct FileTailer: Sendable {
     mutating func read(
         expecting expected: FileIdentity? = nil,
         onReset: () -> Void = {},
+        compactCodexStrings: Bool = false,
         onLineAt: (UnsafeRawBufferPointer, Int64) -> Void
     ) -> ReadResult {
         var result = ReadResult()
@@ -92,7 +96,9 @@ struct FileTailer: Sendable {
         }
         guard offset < stat.size else { return result }
 
-        let capacity = Int(min(Int64(Self.chunkBytes), stat.size - offset))
+        lines.compactCodexStrings = compactCodexStrings
+        let chunk = compactCodexStrings ? 256 << 10 : Self.chunkBytes
+        let capacity = Int(min(Int64(chunk), stat.size - offset))
         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
         defer { buffer.deallocate() }
         while offset < stat.size {
@@ -108,6 +114,7 @@ struct FileTailer: Sendable {
             offset += Int64(count)
             result.bytesRead += count
         }
+        if lines.oversizedLines > 0 { result.oversized = true }
         return result
     }
 

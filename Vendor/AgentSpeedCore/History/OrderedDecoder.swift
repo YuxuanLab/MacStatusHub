@@ -29,6 +29,7 @@ final class OrderedDecoder: @unchecked Sendable {
 
     private let jobs: [Job]
     private let maxFilesAhead: Int
+    private let includeTools: Bool
     private let maxBytesAhead: Int64
     private let condition = NSCondition()
     private var nextToClaim = 0
@@ -38,7 +39,8 @@ final class OrderedDecoder: @unchecked Sendable {
     private var cancelled = false
     private var runningWorkers = 0
 
-    init(jobs: [Job], maxFilesAhead: Int = 256, maxBytesAhead: Int64 = 256 << 20) {
+    init(jobs: [Job], maxFilesAhead: Int = 256, maxBytesAhead: Int64 = 256 << 20, includeTools: Bool = true) {
+        self.includeTools = includeTools
         self.jobs = jobs
         self.maxFilesAhead = max(1, maxFilesAhead)
         self.maxBytesAhead = max(1, maxBytesAhead)
@@ -98,7 +100,7 @@ final class OrderedDecoder: @unchecked Sendable {
         while let index = claim() {
             let job = jobs[index]
             var reader = job.reader ?? TranscriptReader(path: job.path, start: .beginning)
-            let output = TranscriptDecoder.decode(job.family, reader: &reader, tools: true)
+            let output = TranscriptDecoder.decode(job.family, reader: &reader, tools: includeTools)
             condition.lock()
             if !cancelled {
                 results[index] = Output(lines: output.lines, read: output.read, tools: output.tools, reader: reader)

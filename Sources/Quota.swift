@@ -3,29 +3,49 @@ import Darwin
 import Foundation
 
 struct Limit: Equatable {
-    let minutes: Int
+    let minutes: Int?
     let used: Double
     let reset: Date?
     var remaining: Int { 100 - min(100, max(0, Int(used.rounded()))) }
     var label: String {
-        (10000...10160).contains(minutes) ? "周" : (290...310).contains(minutes) ? "5 小时" : "\(minutes) 分钟"
+        guard let minutes else { return "周期未知 · " }
+        if isWeek { return "周" }
+        if isSession { return "5 小时" }
+        if minutes.isMultiple(of: 1440) { return "\(minutes / 1440) 天" }
+        if minutes.isMultiple(of: 60) { return "\(minutes / 60) 小时" }
+        return "\(minutes) 分钟"
     }
-    var isWeek: Bool { (10000...10160).contains(minutes) }
+    var isSession: Bool { minutes.map { (290...310).contains($0) } ?? false }
+    var menuPeriod: String {
+        guard let minutes else { return " ?" }
+        if isWeek { return "" }
+        if isSession { return " 5h" }
+        if minutes.isMultiple(of: 1440) { return " \(minutes/1440)d" }
+        if minutes.isMultiple(of: 60) { return " \(minutes/60)h" }
+        return " \(minutes)m"
+    }
+    var isWeek: Bool { minutes.map { (10000...10160).contains($0) } ?? false }
     func valid(_ now: Date) -> Bool { reset.map { $0 > now } ?? true }
 }
 struct Balance: Equatable {
     let stamp: Date
     let limits: [Limit]
     let direct: Bool
+    func current(_ window: Limit, at now: Date) -> Bool {
+        let age = now.timeIntervalSince(stamp)
+        return age >= -60 && window.valid(now) && (age < 86400 || window.reset != nil)
+    }
+    func window(weekly: Bool, at now: Date) -> Limit? {
+        limits.first { current($0, at: now) && (weekly ? $0.isWeek : $0.isSession) }
+    }
     func best(at now: Date) -> Limit? {
-        let values = limits.filter {
-            $0.valid(now) && (now.timeIntervalSince(stamp) < 86400 || $0.reset != nil)
-        }
-        return values.first(where: { $0.isWeek }) ?? values.first
+        let values = limits.filter { current($0, at: now) }
+        return values.first(where: { $0.isWeek }) ?? values.first(where: { $0.isSession })
+            ?? values.first(where: { $0.minutes != nil }) ?? values.first
     }
     static func from(_ s: QuotaSnapshot) -> Balance? {
         let list = s.windows.compactMap { w -> Limit? in
-            guard let minutes = w.minutes, minutes > 0, w.usedPercent.isFinite,
+            guard let minutes = w.minutes, (1...525600).contains(minutes), w.usedPercent.isFinite,
                 (0...100).contains(w.usedPercent)
             else { return nil }
             return Limit(
@@ -38,16 +58,36 @@ struct Balance: Equatable {
     }
     static func fromRPC(_ result: [String: Any], at stamp: Date = Date()) -> Balance? {
         let buckets = result["rateLimitsByLimitId"] as? [String: Any]
-        guard let bucket = (buckets?["codex"] ?? result["rateLimits"]) as? [String: Any],
-            (bucket["limitId"] as? String ?? "codex") == "codex"
-        else { return nil }
+        // Legacy responses have a single unnamed bucket. When other named
+        // buckets exist, do not silently attribute an unrelated one to Codex.
+        let named = buckets?["codex"] as? [String: Any]
+        guard let bucket = named ?? result["rateLimits"] as? [String: Any] else { return nil }
+        if let raw = bucket["limitId"], !(raw is NSNull) {
+            guard raw as? String == "codex" else { return nil }
+        } else if named == nil && buckets?.isEmpty == false {
+            return nil
+        }
         let list = ["primary", "secondary"].compactMap { key -> Limit? in
             guard let slot = bucket[key] as? [String: Any], let used = slot["usedPercent"] as? NSNumber,
                 CFGetTypeID(used) != CFBooleanGetTypeID(), used.doubleValue.isFinite,
-                (0...100).contains(used.doubleValue),
-                let minutes = slot["windowDurationMins"] as? Int, minutes > 0, minutes <= 525600
+                (0...100).contains(used.doubleValue)
             else { return nil }
-            let reset = (slot["resetsAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+            // The CLI permits null durations. Preserve the reading without
+            // guessing that it belongs to a five-hour or weekly allowance.
+            var minutes: Int?
+            if let raw = slot["windowDurationMins"], !(raw is NSNull) {
+                guard let duration = raw as? NSNumber, CFGetTypeID(duration) != CFBooleanGetTypeID(),
+                    let length = duration as? Int, (1...525600).contains(length)
+                else { return nil }
+                minutes = length
+            }
+            var reset: Date?
+            if let raw = slot["resetsAt"], !(raw is NSNull) {
+                guard let epoch = raw as? NSNumber, CFGetTypeID(epoch) != CFBooleanGetTypeID(),
+                    epoch.doubleValue.isFinite, (0...4_102_444_800).contains(epoch.doubleValue)
+                else { return nil }
+                reset = Date(timeIntervalSince1970: epoch.doubleValue)
+            }
             return Limit(minutes: minutes, used: used.doubleValue, reset: reset)
         }
         if list.isEmpty { return nil }
@@ -75,17 +115,22 @@ enum QuotaReadError: Error { case notInstalled, unavailable, timeout }
 enum QuotaQuery {
     private static let candidates = [
         "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-        "/Applications/Codex.app/Contents/Resources/codex", "/opt/homebrew/bin/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        "/Applications/Codex.app/Contents/Resources/codex",
+        "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
     ]
     // One explicit action -> one isolated stdio client. No prompts, login, or recurring requests.
     static func run() throws -> Balance {
         guard let file = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw QuotaReadError.notInstalled
         }
+        return try read(from: URL(fileURLWithPath: file))
+    }
+    static func read(from client: URL) throws -> Balance {
         let task = Process()
         let input = Pipe()
         let output = Pipe()
-        task.executableURL = URL(fileURLWithPath: file)
+        task.executableURL = client
         task.arguments = ["app-server", "--stdio"]
         task.environment = QueryEnvironment.values()
         task.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
@@ -119,7 +164,8 @@ enum QuotaQuery {
                     let line = Data(pending[..<end])
                     pending.removeSubrange(...end)
                     guard let row = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                        row["id"] as? Int == id
+                        let number = row["id"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                        (number as? Int) == id
                     else { continue }
                     guard let result = row["result"] as? [String: Any] else {
                         throw QuotaReadError.unavailable
@@ -152,32 +198,87 @@ enum QuotaQuery {
 }
 
 enum BarQuota: String, CaseIterable {
-    case codex, geminiWeek, geminiSession, off
+    case codex, codexSession, geminiWeek, geminiSession, claudeSession, claudeWeek, grok, geminiCLI,
+        deepSeekCNY,
+        deepSeekUSD, off
+    var source: SourceKind? {
+        switch self {
+        case .codex, .codexSession: return .codex
+        case .geminiSession, .geminiWeek: return .antigravity
+        case .claudeWeek, .claudeSession: return .claudeCode
+        case .grok: return .grokBuild
+        case .geminiCLI: return .gemini
+        case .deepSeekCNY, .deepSeekUSD: return .deepseek
+        case .off: return nil
+        }
+    }
+    var currency: String? { self == .deepSeekCNY ? "CNY" : self == .deepSeekUSD ? "USD" : nil }
+    func extraLabel(_ reading: ProviderReading?, at now: Date, used: Bool) -> String {
+        if let currency {
+            let value = reading?.funds(at: now).first { $0.currency == currency }
+            return "DS " + (value?.short ?? (currency + " —"))
+        }
+        let item = reading?.choice(self, at: now)
+        let prefix: String
+        switch self {
+        case .claudeSession: prefix = "Claude 5h"
+        case .claudeWeek: prefix = "Claude 周"
+        case .grok: prefix = "Grok" + (item.map { " " + $0.label } ?? "")
+        case .geminiCLI: prefix = "GCLI"
+        default: return ""
+        }
+        guard let item else { return prefix + " —" }
+        return prefix + (used ? " 用" : " 余") + String(used ? 100 - item.remaining : item.remaining) + "%"
+    }
     var usesGemini: Bool { self == .geminiWeek || self == .geminiSession }
     var title: String {
         switch self {
         case .codex: return "Codex"
+        case .codexSession: return "Codex · 5 小时"
         case .geminiWeek: return "Antigravity · Gemini 周"
         case .geminiSession: return "Antigravity · Gemini 5 小时"
+        case .claudeWeek: return "Claude Code · 周"
+        case .claudeSession: return "Claude Code · 5 小时"
+        case .grok: return "Grok Build · 账期"
+        case .geminiCLI: return "Gemini CLI · 最低剩余组"
+        case .deepSeekCNY: return "DeepSeek API · 人民币"
+        case .deepSeekUSD: return "DeepSeek API · 美元"
         case .off: return "不显示额度"
         }
     }
     var short: String { usesGemini ? "AG" : "Codex" }
     func chosen(codex: Balance?, gemini: Balance?, now: Date) -> Limit? {
         switch self {
-        case .off: return nil
+        case .off, .claudeSession, .claudeWeek, .grok, .geminiCLI, .deepSeekCNY, .deepSeekUSD: return nil
         case .codex: return codex?.best(at: now)
+        case .codexSession: return codex?.window(weekly: false, at: now)
         case .geminiWeek, .geminiSession:
-            return gemini?.limits.first {
-                $0.valid(now) && (self == .geminiWeek ? $0.isWeek : (290...310).contains($0.minutes))
-            }
+            return gemini?.window(weekly: self == .geminiWeek, at: now)
         }
+    }
+    // An explicit menu selection never substitutes a different period.
+    // The card pins the period on display, preserving a valid manual choice.
+    func codexCard(_ balance: Balance?, at now: Date) -> BarQuota {
+        if self == .codexSession
+            && (balance?.window(weekly: false, at: now) != nil || balance?.best(at: now) == nil)
+        {
+            return .codexSession
+        }
+        return .codex
+    }
+    func geminiCard(_ balance: Balance?, at now: Date) -> BarQuota {
+        if usesGemini, chosen(codex: nil, gemini: balance, now: now) != nil { return self }
+        if balance?.window(weekly: true, at: now) != nil { return .geminiWeek }
+        if balance?.window(weekly: false, at: now) != nil { return .geminiSession }
+        return usesGemini ? self : .geminiWeek
     }
     func label(_ limit: Limit?, used: Bool) -> String {
         if self == .off { return "" }
-        let name =
-            short
-            + (usesGemini ? (self == .geminiSession ? " 5h" : " 周") : (limit?.isWeek == false ? " 5h" : ""))
+        let period =
+            usesGemini
+            ? (self == .geminiSession ? " 5h" : " 周")
+            : self == .codexSession ? " 5h" : limit?.menuPeriod ?? ""
+        let name = short + period
         guard let limit else { return name + " —" }
         return name + (used ? " 用" : " 余") + String(used ? 100 - limit.remaining : limit.remaining) + "%"
     }

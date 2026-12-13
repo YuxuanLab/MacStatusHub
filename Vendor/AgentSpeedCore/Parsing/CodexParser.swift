@@ -12,6 +12,52 @@ struct CodexParser: Sendable {
     private var myAgentPath = CodexParser.defaultAgentPath
     private var pendingStartMs: Int64?
     private var streaming = false
+    private var location: Int64?
+    private var headerOffset: Int64?
+    private var contextOffset: Int64?
+    private var quotaOffset: Int64?
+
+    var position: CodexPosition {
+        CodexPosition(header: headerOffset, context: contextOffset, quota: quotaOffset, pendingStart: pendingStartMs,
+                      firstOutput: firstOutputMs, streaming: streaming, modern: sawModernUsage,
+                      legacy: previousLegacyTotals, phase: state.phase, since: state.phaseSinceMs,
+                      inFlight: state.inFlightStartMs, lastLine: state.lastLineMs)
+    }
+
+    mutating func consumeAt(_ offset: Int64, bytes: UnsafeRawBufferPointer, deduper: inout Deduper, emit: (ResponseUpsert) -> Void) {
+        location = offset >= 0 ? offset : nil
+        consume(CodexLineExtractor.extract(bytes), deduper: &deduper, emit: emit)
+        location = nil
+    }
+
+    mutating func restore(_ saved: CodexPosition, read: (Int64) -> CodexLine?) -> Bool {
+        var empty = Deduper(capacity: 1)
+        if let index = saved.header {
+            guard let line = read(index), case .sessionMeta = line.kind else { return false }
+            consume(.line(line), deduper: &empty) { _ in }
+            headerOffset = index
+        }
+        if let index = saved.context {
+            guard let line = read(index), case .turnContext = line.kind else { return false }
+            consume(.line(line), deduper: &empty) { _ in }
+            contextOffset = index
+        }
+        if let index = saved.quota {
+            guard let line = read(index), let limits = line.rateLimits, let stamp = line.timestampMs else { return false }
+            noteQuota(limits, at: stamp)
+            quotaOffset = index
+        }
+        pendingStartMs = saved.pendingStart
+        firstOutputMs = saved.firstOutput
+        streaming = saved.streaming
+        sawModernUsage = saved.modern
+        previousLegacyTotals = saved.legacy
+        state.phase = saved.phase
+        state.phaseSinceMs = saved.since
+        state.inFlightStartMs = saved.inFlight
+        state.lastLineMs = saved.lastLine
+        return true
+    }
     /// The output line that started the streaming response (METRICS 4.2).
     private var firstOutputMs: Int64?
     private var sawModernUsage = false
@@ -80,6 +126,7 @@ struct CodexParser: Sendable {
             // Only the first session_meta applies; sub-agent files copy their parent's right after their own.
             guard state.thread == nil else { return }
             state.noteLine(at: timestamp)
+            headerOffset = location
             state.thread = SessionThread(id: meta.id, parentId: meta.parentThreadId, createdMs: timestamp)
             if let cwd = meta.cwd { state.setProject(fromWorkingDirectory: cwd) }
             myAgentPath = meta.agentPath ?? Self.defaultAgentPath
@@ -121,7 +168,7 @@ struct CodexParser: Sendable {
             return
 
         case .turnContext(let model, let cwd):
-            if let model { state.model = model }
+            if let model { state.model = model; contextOffset = location }
             if let cwd { state.setProject(fromWorkingDirectory: cwd) }
 
         case .input:
@@ -182,6 +229,7 @@ struct CodexParser: Sendable {
             if !line.windows.isEmpty { quotaLines?.append(line) }
         }
         guard !windows.isEmpty, timestamp > quota?.observedMs ?? .min else { return }
+        quotaOffset = location
         quota = QuotaSnapshot(source: .codex, observedMs: timestamp, windows: windows)
     }
 

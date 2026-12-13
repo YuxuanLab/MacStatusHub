@@ -23,6 +23,7 @@ struct Deduper: Sendable {
     private var ring: [String] = []
     private var head = 0
     private var ledger: KeyLedger?
+    var progress: UsageClaims?
 
     init(capacity: Int = Deduper.defaultCapacity) {
         self.capacity = max(1, capacity)
@@ -41,20 +42,23 @@ struct Deduper: Sendable {
         ledger?.insertSettled(hashes)
     }
 
-    var count: Int { ledger?.count ?? owners.count }
+    var count: Int { progress?.count ?? ledger?.count ?? owners.count }
 
     func contains(_ key: String) -> Bool {
+        if let progress { return progress.owner(key) != nil }
         if let ledger { return ledger.contains(KeyHash.fnv1a(key)) }
         return owners[key] != nil
     }
 
     /// True when another file already owns the key; never claims it.
     func isOwnedByOtherFile(_ key: String, for file: FileID) -> Bool {
+        if let progress { return progress.other(key, for: file) }
         if let ledger { return ledger.isOwnedElsewhere(KeyHash.fnv1a(key), by: file) }
         return owners[key].map { $0 != file } ?? false
     }
 
     mutating func claim(_ key: String, for file: FileID) -> Claim {
+        if let progress { return progress.claim(key, for: file) }
         if ledger != nil { return ledger!.claim(KeyHash.fnv1a(key), for: file) }
         if let owner = owners[key] {
             return owner == file ? .sameFile : .otherFile

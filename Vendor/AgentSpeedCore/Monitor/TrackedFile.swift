@@ -33,6 +33,8 @@ final class TrackedFile {
     var isDirty = false
     /// Some read of the file completed (seeded or live).
     var wasRead = false
+    var checkpoint: UsageCheckpoint?
+    var restoredWholeFile = false
     /// The parser keeps Codex token counts for the quota estimate (QUOTAS 10.4).
     var collectsQuotaLines = false {
         didSet { if collectsQuotaLines { parser.collectCodexQuotaLines() } }
@@ -65,6 +67,7 @@ final class TrackedFile {
     /// A Factory Droid session also changes when its sidecar does, whatever its modification time (METRICS 4.16).
     func hasChanged(comparedTo stat: FileStat) -> Bool {
         stat.size != lastStat.size || stat.modifiedNs != lastStat.modifiedNs || stat.identity != lastStat.identity
+            || (checkpoint != nil && stat.changedNs != lastStat.changedNs)
             || parser.sidecarHasChanged
     }
 }

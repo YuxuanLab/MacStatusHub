@@ -439,6 +439,11 @@ public enum SpeedEvent: Equatable, Sendable {
 
 public struct MonitorConfiguration: Equatable, Sendable {
     public var enabledSources: Set<SourceKind>
+    /// Tool quality scoring is independent of token counts and response timestamps.
+    public var collectsToolMetrics = true
+    /// Explicit opt-in by the menu app. A nil location keeps the library stateless.
+    public var usageCacheDirectory: URL?
+    public var rebuildUsageCache = false
     /// Every source's location list (METRICS 2.1); a source without one reads its automatic roots.
     public var locations: SourceLocations
     /// Tests: replaces the automatic roots of a family that are otherwise derived from the environment and the home

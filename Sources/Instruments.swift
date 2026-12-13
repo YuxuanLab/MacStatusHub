@@ -1,17 +1,6 @@
 import AgentSpeedCore
 import AppKit
 
-@MainActor enum DialInk {
-    static let top = Palette.pick(0x19364B, 0x193448)
-    static let base = Palette.pick(0x141D32, 0x121B2C)
-    static let ice = Palette.pick(0xC7D5E5, 0xC7D5E5)
-    static let teal = Palette.pick(0x5CE4C6, 0x5CE4C6)
-    static let periwinkle = Palette.pick(0x96B8FF, 0x96B8FF)
-    static let critical = Palette.pick(0xFF958F, 0xFF958F)
-    static let attention = Palette.pick(0xFFC474, 0xFFC474)
-    static let line = NSColor.white.withAlphaComponent(0.16)
-}
-
 /// A single, stationary background. The two small instruments invalidate independently.
 @MainActor final class InstrumentPanel: Surface {
     override func draw(_ dirtyRect: NSRect) {
@@ -19,7 +8,7 @@ import AppKit
         let shape = NSBezierPath(roundedRect: rect, xRadius: corner, yRadius: corner)
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: bounds).addClip()
-        NSGradient(starting: DialInk.top, ending: DialInk.base)?.draw(in: shape, angle: 22)
+        NSGradient(starting: Palette.top, ending: Palette.base)?.draw(in: shape, angle: 22)
         NSGraphicsContext.restoreGraphicsState()
     }
 }
@@ -35,6 +24,10 @@ import AppKit
         setAccessibilityElement(false)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
     func show(_ value: Int?) {
         guard value != percent else { return }
         percent = value
@@ -45,7 +38,7 @@ import AppKit
         let radius = bounds.width / 2 - 3
         let track = NSBezierPath(ovalIn: bounds.insetBy(dx: 3, dy: 3))
         track.lineWidth = 5.5
-        NSColor.white.withAlphaComponent(0.135).setStroke()
+        Palette.track.setStroke()
         track.stroke()
         guard let value = percent, value > 0 else { return }
         let arc = NSBezierPath()

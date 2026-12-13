@@ -2,8 +2,9 @@
 source "$(dirname "$0")/toolchain.sh"
 app="$PWD/dist/状态中心.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" .build/Hub.iconset
-if [[ ! -e .build/Hub.icns || scripts/icon.swift -nt .build/Hub.icns ]]; then
-    swift -sdk "$SDKROOT" scripts/icon.swift .build/Hub.iconset
+if [[ ! -e .build/Hub.icns || scripts/icon.swift -nt .build/Hub.icns || Sources/Brand.swift -nt .build/Hub.icns ]]; then
+    swiftc -sdk "$SDKROOT" -parse-as-library Sources/Brand.swift scripts/icon.swift -o .build/icon-builder
+    .build/icon-builder .build/Hub.iconset
     iconutil -c icns .build/Hub.iconset -o .build/Hub.icns
 fi
 ./scripts/compile.sh Sources/*.swift -o .build/MacStatusHub

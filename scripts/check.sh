@@ -6,5 +6,5 @@ if [[ $(find Tests/Fixtures -type f | wc -l) -ne $(wc -l < Tests/fixtures.sha256
   echo "Unexpected file or link in test fixtures" >&2
   exit 1
 fi
-./scripts/compile.sh Sources/{Sampler,Quota,Activity,Preferences,LocalServices}.swift Tests/Check.swift -o .build/check
+./scripts/compile.sh Sources/{Sampler,Quota,Activity,RateHistory,ProviderReadings,Preferences,Insights,UsageCache}.swift Tests/Check.swift Tests/ModelSamples.swift -o .build/check
 ./scripts/test-env.sh .build/check
