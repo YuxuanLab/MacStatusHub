@@ -8,8 +8,8 @@
  <key>CFBundleExecutable</key><string>MacStatusHub</string>
  <key>CFBundlePackageType</key><string>APPL</string>
  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
- <key>CFBundleShortVersionString</key><string>0.1.15</string>
- <key>CFBundleVersion</key><string>20</string>
+ <key>CFBundleShortVersionString</key><string>0.1.18</string>
+ <key>CFBundleVersion</key><string>23</string>
  <key>CFBundleIconFile</key><string>Hub.icns</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>LSUIElement</key><true/>

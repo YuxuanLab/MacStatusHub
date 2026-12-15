@@ -1,3 +1,53 @@
+diff --git a/macos/Sources/AgentSpeedCore/Antigravity/AntigravityParser.swift b/macos/Sources/AgentSpeedCore/Antigravity/AntigravityParser.swift
+index 1a17249..0f2cda7 100644
+--- a/macos/Sources/AgentSpeedCore/Antigravity/AntigravityParser.swift
++++ b/macos/Sources/AgentSpeedCore/Antigravity/AntigravityParser.swift
+@@ -147,10 +147,16 @@ struct AntigravityParser: Sendable {
+         }
+         if AntigravityStep.failedStatuses.contains(row.status) { startMs = nil }
+         let claim = deduper.claim(key, for: fileID)
+-        let record = ResponseRecord(
++        var record = ResponseRecord(
+             key: key, source: .antigravity, agentId: agentId, model: model(forStep: row.idx), startMs: startMs,
+             endMs: endMs, usage: usage.tokens, isFinal: true, modes: modes(forStep: row.idx, usage: usage)
+         )
++        // 'started' can be the end of the step. Use the actual viewable
++        // boundary only with a generation end, never a later tool completion.
++        if metadata.finishedGeneratingMs != nil || metadata.lastCompletedChunkMs != nil {
++            record.displayStartMs = metadata.viewableMs
++        }
++        if usage.response > 0 { record.responseTokens = Int(usage.response) }
+         let previous = emitted[key]
+         emitted[key] = Emitted(idx: row.idx, usage: usage, record: record)
+         if previous?.record != record { emit(ResponseUpsert(record: record, isCompletion: claim == .new)) }
+@@ -234,7 +240,10 @@ struct AntigravityParser: Sendable {
+         switch latest.stepType {
+         case AntigravityStep.plannerResponse:
+             if open {
+-                state.setPhase(.generating, at: at, inFlightStartMs: latest.metadata.createdMs)
++                let visible = latest.metadata.viewableMs.flatMap { timestamp in
++                    timestamp >= (latest.metadata.createdMs ?? timestamp) ? timestamp : nil
++                }
++                state.setPhase(.generating, at: at, inFlightStartMs: visible)
+             } else {
+                 state.setPhase(.idle, at: at)
+             }
+@@ -242,13 +251,13 @@ struct AntigravityParser: Sendable {
+             if AntigravityStep.failedStatuses.contains(latest.status) {
+                 state.setPhase(.idle, at: at)
+             } else {
+-                state.setPhase(.generating, at: at, inFlightStartMs: latest.metadata.createdMs)
++                state.setPhase(.generating, at: at)
+             }
+         default:
+             if open {
+                 state.setPhase(.tools, at: at)
+             } else if latest.status == AntigravityStep.done {
+-                state.setPhase(.generating, at: at, inFlightStartMs: latest.metadata.completedMs ?? latest.metadata.createdMs)
++                state.setPhase(.generating, at: at)
+             } else {
+                 state.setPhase(.idle, at: at)
+             }
 diff --git a/macos/Sources/AgentSpeedCore/Engine/AgentParents.swift b/macos/Sources/AgentSpeedCore/Engine/AgentParents.swift
 index 8e59fbe..bb74a2c 100644
 --- a/macos/Sources/AgentSpeedCore/Engine/AgentParents.swift
@@ -11,8 +61,169 @@ index 8e59fbe..bb74a2c 100644
              case .codex, .dsh:
                  parent = member.thread?.parentId.flatMap { threads[member.family]?[$0]?.id }
              case .claude, .qoderCli:
+diff --git a/macos/Sources/AgentSpeedCore/Engine/LiveRate.swift b/macos/Sources/AgentSpeedCore/Engine/LiveRate.swift
+index 41d2a60..c094aa7 100644
+--- a/macos/Sources/AgentSpeedCore/Engine/LiveRate.swift
++++ b/macos/Sources/AgentSpeedCore/Engine/LiveRate.swift
+@@ -36,8 +36,13 @@ struct SpeedReferences: Sendable {
+         var costMicroUsd: Int64 = 0
+         var costDurationMs: Int64 = 0
+         var hasCost = false
++        var segmented = false
+ 
+         mutating func add(_ response: TimedResponse) {
++            // Don't let a long end-to-end fallback swamp a segmented sample.
++            if response.liveSample?.segmented == true {
++                if !segmented { self = Sums(); segmented = true }
++            } else if segmented { return }
+             count += 1
+             output += response.output
+             total += response.total
+@@ -82,15 +87,46 @@ struct SpeedReferences: Sendable {
+         }
+     }
+ 
+-    func recent(for agentId: String) -> Rate? {
+-        recentByAgent[agentId]?.speed
++    func recent(for agent: EngineAgent) -> Rate? {
++        guard agent.source == .codex || agent.source == .antigravity else {
++            return recentByAgent[agent.id]?.speed
++        }
++        // Only active rows need a fallback. Reject another model on the
++        // same thread, and prefer this thread to any other matching thread.
++        guard agent.phase != .idle else { return recentByAgent[agent.id]?.speed }
++        let cutoff = nowMs - SpeedEngine.recentWindowMs
++        var same = Sums()
++        var matching = Sums()
++        for response in timed {
++            let row = response.record
++            if response.endMs < cutoff {
++                if same.count > 0 || matching.count > 0 || response.endMs < nowMs - SpeedEngine.fallbackWindowMs { break }
++                // A long-running step may outlast the usual ten-minute window.
++                // Use only the last compatible sample from the very same thread.
++                guard row.agentId == agent.id, row.source == agent.source else { continue }
++                if let model = agent.model, let recorded = row.model, model != recorded { continue }
++                same.add(response)
++                break
++            }
++            guard row.source == agent.source else { continue }
++            if row.agentId == agent.id {
++                if let model = agent.model, let recorded = row.model, model != recorded { continue }
++                same.add(response)
++                if same.count == SpeedEngine.recentCount { break }
++            } else if agent.model != nil, row.model == agent.model, matching.count < SpeedEngine.recentCount {
++                matching.add(response)
++            }
++        }
++        if same.count > 0 { return same.estimate.speed }
++        return matching.count > 0 ? matching.estimate.speed : nil
+     }
+ 
+     /// The agent's recent speed, else the same-model fallback, else the same-source fallback; the cost rate and
+     /// reasoning share come from the same reference set.
+     func estimate(for agent: EngineAgent) -> SpeedEstimate? {
+         if let own = recentByAgent[agent.id] { return own }
+-        if let model = agent.model, let byModel = fallback(where: { $0.model == model }) { return byModel }
++        if let model = agent.model, let byModel = fallback(where: { $0.source == agent.source && $0.model == model }) { return byModel }
++        if agent.source == .codex || agent.source == .antigravity { return nil }
+         return fallback(where: { $0.source == agent.source })
+     }
+ 
+@@ -189,7 +225,11 @@ struct LiveWindow: Sendable {
+             guard overlap > 0 else { continue }
+             let share = Double(overlap) / Double(response.durationMs)
+             let tokens = Rate(output: response.output * share, total: response.total * share)
+-            measured.add(tokens)
++            let approximate = response.liveSample?.estimated == true
++            if approximate {
++                estimated.add(tokens)
++                estimatedSourceTokens[response.record.source, default: .zero].add(tokens)
++            } else { measured.add(tokens) }
+             sourceTokens[response.record.source, default: .zero].add(tokens)
+             agentTokens[response.record.agentId, default: .zero].add(tokens)
+             addIntelligence(
+@@ -203,7 +243,7 @@ struct LiveWindow: Sendable {
+             }
+             if tracksCells {
+                 let cell = HostSource(host: response.record.host, source: response.record.source)
+-                cells.add(tokens, estimated: false, cell: cell)
++                cells.add(tokens, estimated: approximate, cell: cell)
+                 cells.addIntelligence(output: tokens.output, reasoning: response.reasoning * share, cell: cell)
+                 if let microUsd = response.record.costMicroUsd {
+                     cells.addCost(LiveCost(microUsdPerSecond: Double(microUsd) * share, knownOutput: tokens.output), cell: cell)
+diff --git a/macos/Sources/AgentSpeedCore/Engine/ResponseTiming.swift b/macos/Sources/AgentSpeedCore/Engine/ResponseTiming.swift
+index de670c8..0543194 100644
+--- a/macos/Sources/AgentSpeedCore/Engine/ResponseTiming.swift
++++ b/macos/Sources/AgentSpeedCore/Engine/ResponseTiming.swift
+@@ -27,21 +27,61 @@ enum ResponseTiming {
+     }
+ }
+ 
++/// Non-reasoning output for the menu only. No changes to daily/weekly
++/// ledgers, request duration, charging, or the original response record.
++public struct LiveOutputSample: Sendable {
++    public let startMs: Int64
++    public let tokens: Int
++    public let segmented: Bool
++    public let estimated: Bool
++    public let durationMs: Int64
++    public var rate: Double { Double(tokens) * 1000 / Double(durationMs) }
++}
++
++extension ResponseRecord {
++    public var liveOutputSample: LiveOutputSample? {
++        guard isFinal, let sent = startMs, endMs >= sent else { return nil }
++        let split = source == .antigravity || source == .codex
++        let count = split ? max(0, usage.output - min(usage.output, max(0, usage.reasoning))) : usage.output
++        let tokens = responseTokens.flatMap { $0 > 0 && $0 <= usage.output ? $0 : nil } ?? count
++        guard tokens > 0 else { return nil }
++        // Buffered Codex records can all land at the same instant. A few
++        // milliseconds between completed items are not a reliable token clock.
++        let boundary = displayStartMs.flatMap { t -> Int64? in
++            guard split, t >= sent, t < endMs, endMs.subtractingReportingOverflow(t).overflow == false else { return nil }
++            if source == .codex && endMs - t < ResponseTiming.minDurationMs { return nil }
++            return t
++        }
++        let origin = boundary ?? sent
++        guard let start = ResponseTiming.effectiveStart(startMs: origin, endMs: endMs) else { return nil }
++        return LiveOutputSample(startMs: start, tokens: tokens, segmented: boundary != nil,
++            estimated: split && (source == .codex || boundary == nil || start != origin), durationMs: endMs - start)
++    }
++}
++
+ /// A response with a valid interval, ready for speed math.
+ struct TimedResponse: Sendable {
+     let record: ResponseRecord
+     let startMs: Int64
+     var endMs: Int64 { record.endMs }
+     var durationMs: Int64 { record.endMs - startMs }
+-    var output: Double { Double(record.usage.output) }
++    let liveSample: LiveOutputSample?
++    var output: Double { Double(liveSample?.tokens ?? record.usage.output) }
+     var total: Double { Double(record.usage.total) }
+     /// Reasoning tokens, never more than the output (METRICS 6.9).
+-    var reasoning: Double { Double(min(record.usage.reasoning, record.usage.output)) }
++    var reasoning: Double { liveSample == nil ? Double(min(record.usage.reasoning, record.usage.output)) : 0 }
+ 
+-    init?(_ record: ResponseRecord) {
+-        guard let start = ResponseTiming.effectiveStart(startMs: record.startMs, endMs: record.endMs) else { return nil }
++    init?(_ record: ResponseRecord, forLiveDisplay: Bool = false) {
+         self.record = record
+-        startMs = start
++        if forLiveDisplay && record.isFinal && (record.source == .codex || record.source == .antigravity) {
++            guard let sample = record.liveOutputSample else { return nil }
++            liveSample = sample
++            startMs = sample.startMs
++        } else {
++            guard let start = ResponseTiming.effectiveStart(startMs: record.startMs, endMs: record.endMs) else { return nil }
++            liveSample = nil
++            startMs = start
++        }
+     }
+ 
+     /// Spreads output and total tokens uniformly over one-second buckets in `firstSecond...lastSecond`.
 diff --git a/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift b/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift
-index 6bee14d..92f3cb8 100644
+index 6bee14d..4e084cb 100644
 --- a/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift
 +++ b/macos/Sources/AgentSpeedCore/Engine/SpeedEngine.swift
 @@ -20,6 +20,9 @@ struct SpeedEngine: Sendable {
@@ -70,6 +281,24 @@ index 6bee14d..92f3cb8 100644
          var ends: [String: Int64] = [:]
          for record in responses.values {
              ends[record.agentId] = max(ends[record.agentId] ?? record.endMs, record.endMs)
+@@ -437,7 +450,7 @@ struct SpeedEngine: Sendable {
+         let cutoff = nowMs - Self.retentionMs
+         var timed: [TimedResponse] = []
+         for record in responses.values where record.endMs >= cutoff {
+-            if let response = TimedResponse(record) { timed.append(response) }
++            if let response = TimedResponse(record, forLiveDisplay: true) { timed.append(response) }
+         }
+         timed.sort { lhs, rhs in
+             lhs.endMs != rhs.endMs ? lhs.endMs > rhs.endMs : lhs.record.key < rhs.record.key
+@@ -511,7 +524,7 @@ struct SpeedEngine: Sendable {
+                 agent: agent,
+                 phase: phase,
+                 live: window.byAgent[agent.id] ?? .zero,
+-                recentSpeed: references.recent(for: agent.id)?.output,
++                recentSpeed: isFresh ? references.recent(for: agent)?.output : nil,
+                 intelligence: intelligence,
+                 perf: perf,
+                 signals: WorkSignals(agent.actions, nowMs: nowMs),
 diff --git a/macos/Sources/AgentSpeedCore/GrokBuild/GrokBuildParser.swift b/macos/Sources/AgentSpeedCore/GrokBuild/GrokBuildParser.swift
 index 2beb077..671f85f 100644
 --- a/macos/Sources/AgentSpeedCore/GrokBuild/GrokBuildParser.swift
@@ -695,7 +924,7 @@ index 0d2cb7c..ab9c7e1 100644
          let responses = session.responses
              .filter { $0.endMs >= todayStartMs }
 diff --git a/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift b/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
-index 4f16e7a..9ef94fc 100644
+index 4f16e7a..aa8bd8a 100644
 --- a/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
 +++ b/macos/Sources/AgentSpeedCore/Monitor/TranscriptSession.swift
 @@ -8,6 +8,10 @@ public struct SeedSummary: Equatable, Sendable {
@@ -730,13 +959,18 @@ index 4f16e7a..9ef94fc 100644
      static let hotWindowMs: Int64 = 120_000
      /// Rediscovery re-checks every file whose last observed change is this recent, and the older ones in turns, each
      /// once every `recheckTurns` rounds: FSEvents stays silent while a writer keeps its file open (METRICS 5).
-@@ -95,11 +101,24 @@ final class TranscriptSession {
+@@ -95,11 +101,29 @@ final class TranscriptSession {
      let enabledSources: Set<SourceKind>
      let limits: ReadingLimits
      private let configuration: MonitorConfiguration
 +    private let usageOnly: UsageLedger?
      private(set) var roots: [Root]
      private var files: [String: TrackedFile] = [:]
++    // A resumed Codex thread still writes to its original (possibly months-old) file.
++    // macOS may defer the file event until the writer closes its descriptor.
++    private static let resumeChecksPerTick = 64
++    private var codexPaths: [String]?
++    private var resumeCursor = 0
      /// Incremental directory walks, by root path.
      private var indexes: [String: DirectoryIndex] = [:]
      private var deduper = Deduper()
@@ -755,7 +989,7 @@ index 4f16e7a..9ef94fc 100644
      private var engine = SpeedEngine()
      /// The quota estimate (QUOTAS 10.3, 10.4): every response the engine prices and every Codex token count read.
      private let spendSink: (any QuotaSpendSink)?
-@@ -110,6 +129,7 @@ final class TranscriptSession {
+@@ -110,6 +134,7 @@ final class TranscriptSession {
      private var recheckTurn = 0
      private var pendingEvents: [SpeedEvent] = []
      private var unreadablePaths: Set<String> = []
@@ -763,7 +997,7 @@ index 4f16e7a..9ef94fc 100644
      private var removedMalformedLines = 0
      private(set) var partialHistory = false
      /// The newest Codex account limits across every Codex location (QUOTAS 3); local files only.
-@@ -154,10 +174,13 @@ final class TranscriptSession {
+@@ -154,10 +179,13 @@ final class TranscriptSession {
          limits: ReadingLimits = .standard,
          pricing: PriceBook? = nil,
          spendSink: (any QuotaSpendSink)? = nil,
@@ -777,7 +1011,7 @@ index 4f16e7a..9ef94fc 100644
          self.limits = limits
          self.clock = clock
          self.spendSink = spendSink
-@@ -180,7 +203,7 @@ final class TranscriptSession {
+@@ -180,7 +208,7 @@ final class TranscriptSession {
          openbitfun = configuration.readsOpenbitfun
              ? OpenBitFunSource(roots: configuration.resolvedOpenbitfunRoots, clock: clock) : nil
          modeContext = AgentModeContext(roots: roots.filter { $0.enabled && $0.readable }.map { ($0.family, $0.path) },
@@ -786,7 +1020,7 @@ index 4f16e7a..9ef94fc 100644
          refreshAvailability()
      }
  
-@@ -193,7 +216,12 @@ final class TranscriptSession {
+@@ -193,7 +221,12 @@ final class TranscriptSession {
      }
  
      var watchedPaths: [String] {
@@ -800,7 +1034,7 @@ index 4f16e7a..9ef94fc 100644
          for directory in opencode?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
          for directory in zcode?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
          for directory in openclaw?.watchedDirectories ?? [] where !paths.contains(directory) { paths.append(directory) }
-@@ -250,9 +278,21 @@ final class TranscriptSession {
+@@ -250,9 +283,21 @@ final class TranscriptSession {
          if opencode?.refreshAvailability() == true { changed = true }
          if zcode?.refreshAvailability() == true { changed = true }
          var resolvedRoots: Set<String> = []
@@ -823,7 +1057,7 @@ index 4f16e7a..9ef94fc 100644
              if available, let resolved = realpath(roots[index].path, nil) {
                  roots[index].canonicalPath = String(cString: resolved)
                  free(resolved)
-@@ -265,29 +305,109 @@ final class TranscriptSession {
+@@ -265,29 +310,109 @@ final class TranscriptSession {
              roots[index].available = available
              roots[index].detected = detected
          }
@@ -936,7 +1170,7 @@ index 4f16e7a..9ef94fc 100644
      /// Reads the startup backlog (METRICS 5). Responses are seeded: they never produce live events.
      func seed(
          todayStartMs: Int64,
-@@ -296,9 +416,13 @@ final class TranscriptSession {
+@@ -296,9 +421,13 @@ final class TranscriptSession {
      ) -> SeedSummary {
          let started = DispatchTime.now().uptimeNanoseconds
          var summary = SeedSummary()
@@ -951,7 +1185,7 @@ index 4f16e7a..9ef94fc 100644
  
          var backlog: [(file: DiscoveredFile, tracked: TrackedFile, start: FileTailer.Start)] = []
          var droidBaselines: [TrackedFile] = []
-@@ -308,6 +432,7 @@ final class TranscriptSession {
+@@ -308,6 +437,7 @@ final class TranscriptSession {
              for file in TranscriptDiscovery.mostRecent(discovered) where files[file.path] == nil {
                  summary.filesDiscovered += 1
                  var readsBacklog = file.stat.modifiedMs >= threshold
@@ -959,7 +1193,7 @@ index 4f16e7a..9ef94fc 100644
                  let start: FileTailer.Start
                  if !readsBacklog {
                      start = .end(file.stat.size)
-@@ -319,7 +444,8 @@ final class TranscriptSession {
+@@ -319,7 +449,8 @@ final class TranscriptSession {
                      partialHistory = true
                      start = .end(file.stat.size)
                      readsBacklog = false
@@ -969,7 +1203,7 @@ index 4f16e7a..9ef94fc 100644
                      // Compressed sessions are always read whole (METRICS 5.3).
                      partialHistory = true
                      if TranscriptReader.isFrameStream(file.path) {
-@@ -352,12 +478,19 @@ final class TranscriptSession {
+@@ -352,12 +483,19 @@ final class TranscriptSession {
                                 reader: item.tracked.reader)
          }
          let totalBytes = max(1, jobs.reduce(Int64(0)) { $0 + $1.size })
@@ -995,7 +1229,7 @@ index 4f16e7a..9ef94fc 100644
          }
          var consumedBytes: Int64 = 0
          for (file, job) in zip(ordered, jobs) {
-@@ -365,10 +498,16 @@ final class TranscriptSession {
+@@ -365,10 +503,16 @@ final class TranscriptSession {
                  decoder.cancel()
                  break
              }
@@ -1013,7 +1247,7 @@ index 4f16e7a..9ef94fc 100644
              if file.family.isDatabase { file.lastReadNs = DispatchTime.now().uptimeNanoseconds }
              summary.filesRead += 1
              summary.bytesRead += Int64(result.read.bytesRead)
-@@ -379,7 +518,7 @@ final class TranscriptSession {
+@@ -379,7 +523,7 @@ final class TranscriptSession {
              file.parser.consume(result.lines, tools: result.tools, deduper: &deduper) { upserts.append($0) }
              file.parser.setSeeding(false)
              if !result.read.failed { _ = file.parser.finishReadCycle { upserts.append($0) } }
@@ -1022,7 +1256,7 @@ index 4f16e7a..9ef94fc 100644
              for upsert in upserts { deliver(upsert, project: project, live: false, agent: agentState(of: file)) }
              finishRead(of: file, result: result.read)
          }
-@@ -429,7 +568,7 @@ final class TranscriptSession {
+@@ -429,7 +573,7 @@ final class TranscriptSession {
              summary.filesRead += openbitfun.filesRead
              summary.bytesRead += openbitfun.bytesRead
          }
@@ -1031,7 +1265,48 @@ index 4f16e7a..9ef94fc 100644
          summary.partialHistory = partialHistory
          summary.durationMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
          return summary
-@@ -681,6 +820,20 @@ final class TranscriptSession {
+@@ -525,7 +669,31 @@ final class TranscriptSession {
+         for file in open.prefix(open.count - Self.maxOpenDatabases) { file.reader.closeConnection() }
+     }
+ 
+-    /// The 1-second fallback: stat files modified in the last two minutes.
++    /// Rotate through dormant, appendable Codex sessions on the existing timer.
++    /// Only stat paths already discovered. Hot files have their own check below.
++    private func pollResumedCodex(nowMs: Int64) -> Bool {
++        guard configuration.usageCacheDirectory != nil, enabledSources.contains(.codex) else { return false }
++        if codexPaths == nil {
++            codexPaths = files.values.compactMap { file in
++                guard file.family == .codex, file.path.hasSuffix(".jsonl"),
++                      !file.root.hasSuffix("/archived_sessions") else { return nil }
++                return file.path
++            }.sorted()
++        }
++        guard let paths = codexPaths, !paths.isEmpty else { return false }
++        var changed = false
++        for _ in 0..<min(Self.resumeChecksPerTick, paths.count) {
++            if resumeCursor >= paths.count { resumeCursor = 0 }
++            let path = paths[resumeCursor]
++            resumeCursor += 1
++            guard let file = files[path], nowMs - file.lastStat.modifiedMs > Self.hotWindowMs,
++                  let stat = FileStat.lstat(path), stat.isRegularFile, file.hasChanged(comparedTo: stat) else { continue }
++            changed = read(file, live: true) || changed
++        }
++        return changed
++    }
++
++    /// The 1-second fallback: stat hot files and a bounded slice of older Codex files.
+     @discardableResult
+     func pollRecentFiles(nowMs: Int64) -> Bool {
+         var changed = false
+@@ -547,6 +715,7 @@ final class TranscriptSession {
+             }
+             if file.hasChanged(comparedTo: stat) { changed = read(file, live: true) || changed }
+         }
++        changed = pollResumedCodex(nowMs: nowMs) || changed
+         changed = readDirtyDatabases() || changed
+         closeIdleDatabases(nowNs: DispatchTime.now().uptimeNanoseconds)
+         return changed
+@@ -681,6 +850,33 @@ final class TranscriptSession {
  
      @discardableResult
      private func read(_ file: TrackedFile, live: Bool) -> Bool {
@@ -1039,6 +1314,19 @@ index 4f16e7a..9ef94fc 100644
 +           file.wasRead || file.lastStat.modifiedMs < todayStartMs - Self.startupLookbackMs {
 +            guard file.hasChanged(comparedTo: now) || file.isDirty else { return false }
 +            let old = file.lastStat
++            if !file.wasRead, file.family == .codex, file.path.hasSuffix(".jsonl"),
++               old.identity == now.identity, now.size > old.size, now.isRegularFile {
++                // The original seed skipped this dormant file entirely. It owns no counts yet.
++                // Restore this file alone so the other active models keep their speed references.
++                file.lastStat = now
++                file.reader = TranscriptReader(path: file.path, start: .beginning, maxLineBytes: limits.maxLineBytes)
++                var summary = SeedSummary()
++                let wasReplaying = replaying
++                replaying = true
++                defer { replaying = wasReplaying }
++                streamSeed(file, summary: &summary)
++                return true
++            }
 +            if !file.wasRead || file.restoredWholeFile || old.identity != now.identity || now.size < old.size ||
 +                (now.size == old.size && now.modifiedNs == old.modifiedNs && now.changedNs != old.changedNs) ||
 +                (!file.family.isDatabase && now.size == old.size && now.modifiedNs != old.modifiedNs) ||
@@ -1052,7 +1340,7 @@ index 4f16e7a..9ef94fc 100644
          if live, let schedule = wholeFileReads, file.reader.readsWholeFile {
              guard !file.wholeReadInFlight else {
                  file.wholeReadAgain = true
-@@ -689,7 +842,8 @@ final class TranscriptSession {
+@@ -689,7 +885,8 @@ final class TranscriptSession {
              file.wholeReadInFlight = true
              file.isDirty = false
              if let stat = file.family.stat(file.path) { file.lastStat = stat }
@@ -1062,7 +1350,7 @@ index 4f16e7a..9ef94fc 100644
              return false
          }
          if file.family.isDatabase { return readDatabase(file, live: live) }
-@@ -699,8 +853,13 @@ final class TranscriptSession {
+@@ -699,8 +896,13 @@ final class TranscriptSession {
          for upsert in upserts { deliver(upsert, project: projectName(of: file), live: live, agent: agentState(of: file)) }
          upserts.removeAll(keepingCapacity: true)
          func consume(_ bytes: UnsafeRawBufferPointer, at offset: Int64) {
@@ -1078,7 +1366,7 @@ index 4f16e7a..9ef94fc 100644
              if !upserts.isEmpty {
                  let project = projectName(of: file)
                  for upsert in upserts { deliver(upsert, project: project, live: live, agent: agentState(of: file)) }
-@@ -712,8 +871,11 @@ final class TranscriptSession {
+@@ -712,8 +914,11 @@ final class TranscriptSession {
              }
          }
          let result: FileTailer.ReadResult
@@ -1092,7 +1380,7 @@ index 4f16e7a..9ef94fc 100644
              result = file.reader.read(onReset: { file.resetParser() }, onLineAt: consume)
          } else {
              result = file.reader.read(onReset: { file.resetParser() }, onMalformed: { file.parser.noteMalformedLine() }) { bytes in
-@@ -813,6 +975,9 @@ final class TranscriptSession {
+@@ -813,6 +1018,9 @@ final class TranscriptSession {
          } else if let stat = result.stat {
              file.lastStat = stat
          }
@@ -1102,7 +1390,7 @@ index 4f16e7a..9ef94fc 100644
          syncAgent(file)
      }
  
-@@ -854,7 +1019,19 @@ final class TranscriptSession {
+@@ -854,7 +1062,24 @@ final class TranscriptSession {
              parentLinksAreStale = false
              remoteParentsChanged = false
          }
@@ -1114,6 +1402,11 @@ index 4f16e7a..9ef94fc 100644
 +            }
 +        }
 +        var output = engine.advance(nowMs: nowMs, todayStartMs: todayStartMs, emitsEvents: emitsEvents, subsets: subsets)
++        for index in output.agents.indices where output.agents[index].phase != .idle
++            && output.agents[index].recentSpeed == nil && output.agents[index].agent.source == .codex {
++            let agent = output.agents[index].agent
++            output.agents[index].recentSpeed = files[agent.id]?.checkpoint?.displayReference(now: nowMs, model: agent.model)
++        }
 +        if cachedDay == todayStartMs {
 +            for (source, totals) in cachedToday {
 +                output.today.addCached(totals)
@@ -1123,7 +1416,7 @@ index 4f16e7a..9ef94fc 100644
          let events = pendingEvents + output.events
          pendingEvents.removeAll()
          return (output, events)
-@@ -870,7 +1047,7 @@ final class TranscriptSession {
+@@ -870,7 +1095,7 @@ final class TranscriptSession {
      }
  
      var unreadableFileCount: Int {
@@ -1132,7 +1425,7 @@ index 4f16e7a..9ef94fc 100644
              + (openclaw?.unreadableDatabaseCount ?? 0) + (hermes?.unreadableFileCount ?? 0) + (devin?.unreadableCount ?? 0)
              + (qoder?.unreadableCount ?? 0) + (openbitfun?.unreadableCount ?? 0)
      }
-@@ -922,6 +1099,18 @@ final class TranscriptSession {
+@@ -922,6 +1147,18 @@ final class TranscriptSession {
      /// `agent`: the state of the agent the response belongs to, as read so far; nil falls back to what the engine holds.
      private func deliver(_ upsert: ResponseUpsert, project: String, live: Bool, agent: @autoclosure () -> AgentState?) {
          guard enabledSources.contains(upsert.record.source) else { return }
@@ -1151,7 +1444,7 @@ index 4f16e7a..9ef94fc 100644
          let nowMs = live ? clock() : nil
          let id = upsert.record.agentId
          if let event = engine.upsert(upsert.record, project: project, isCompletion: upsert.isCompletion, emitsEvents: live,
-@@ -937,6 +1126,7 @@ final class TranscriptSession {
+@@ -937,6 +1174,7 @@ final class TranscriptSession {
      }
  
      private func syncAgent(_ file: TrackedFile) {
@@ -1159,7 +1452,7 @@ index 4f16e7a..9ef94fc 100644
          let state = file.state
          if state.lastLineMs != nil, enabledSources.contains(state.source) {
              let member = AgentParents.Member(id: file.path, family: file.family, thread: state.thread)
-@@ -1104,6 +1294,9 @@ final class TranscriptSession {
+@@ -1104,13 +1342,19 @@ final class TranscriptSession {
              maxLineBytes: limits.maxLineBytes
          )
          nextFileID &+= 1
@@ -1167,22 +1460,24 @@ index 4f16e7a..9ef94fc 100644
 +            tracked.checkpoint = UsageCheckpoint(file: tracked, directory: directory)
 +        }
          if spendSink != nil, family == .codex { tracked.collectsQuotaLines = true }
++        if family == .codex { codexPaths = nil }
          files[file.path] = tracked
          return tracked
-@@ -1111,6 +1304,7 @@ final class TranscriptSession {
+     }
  
      private func untrack(_ path: String) {
          guard let file = files.removeValue(forKey: path) else { return }
++        if file.family == .codex { codexPaths = nil }
 +        if file.wasRead && file.checkpoint != nil { needsUsageRebuild = true }
          removedMalformedLines += file.state.malformedLines
          unreadablePaths.remove(path)
          removeAgent(path)
 diff --git a/macos/Sources/AgentSpeedCore/Monitor/UsageCheckpoint.swift b/macos/Sources/AgentSpeedCore/Monitor/UsageCheckpoint.swift
 new file mode 100644
-index 0000000..8d98361
+index 0000000..6cfa768
 --- /dev/null
 +++ b/macos/Sources/AgentSpeedCore/Monitor/UsageCheckpoint.swift
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,411 @@
 +import CryptoKit
 +import Darwin
 +import Foundation
@@ -1309,6 +1604,7 @@ index 0000000..8d98361
 +    var quota: Int64?
 +    var pendingStart: Int64?
 +    var firstOutput: Int64?
++    var reasoningEnd: Int64?
 +    var streaming = false
 +    var modern = false
 +    var legacy: CodexRawUsage?
@@ -1316,6 +1612,14 @@ index 0000000..8d98361
 +    var since: Int64?
 +    var inFlight: Int64?
 +    var lastLine: Int64?
++}
++
++/// One real, finalized sample for a warm Codex resume. Never feed this
++/// reference back into the engine, timeline or usage ledger.
++private struct ResumeRate: Codable {
++    let ended: Int64
++    let rate: Double
++    let modelDigest: String?
 +}
 +
 +private struct FileSnapshot: Codable {
@@ -1332,6 +1636,8 @@ index 0000000..8d98361
 +    let days: [UsageDay]
 +    let keys: Data
 +    let position: CodexPosition?
++    let resumeRate: ResumeRate?
++    let activeDatabase: Bool?
 +}
 +
 +/// One checkpoint per discovered file. Replaced files get a new identity.
@@ -1343,6 +1649,14 @@ index 0000000..8d98361
 +    private let seekable: Bool
 +    private(set) var days: [UsageDay] = []
 +    private var pending: [String: ResponseRecord] = [:]
++    private var resumeRate: ResumeRate?
++    private var sampleModel: String?
++
++    func displayReference(now: Int64, model: String?) -> Double? {
++        guard let sample = resumeRate, sample.ended <= now, sample.ended >= now - SpeedEngine.fallbackWindowMs,
++              sample.rate.isFinite, sample.rate > 0, sampleModel == nil || model == nil || sampleModel == model else { return nil }
++        return sample.rate
++    }
 +    private var failed = false
 +    private var lastSave: Int64 = 0
 +    private var dirty = false
@@ -1439,6 +1753,10 @@ index 0000000..8d98361
 +            (saved.size == stat.size && saved.modified == stat.modifiedNs && saved.changed == stat.changedNs)
 +                || (seekable && saved.size < stat.size && saved.modified <= stat.modifiedNs)
 +        else { return nil }
++        // A whole-file checkpoint only has counters. For a recently open
++        // Antigravity step we need its phase and timing references as well.
++        if live, file.family == .antigravity, saved.activeDatabase != false,
++           stat.modifiedMs >= now - SpeedEngine.staleMs { return nil }
 +        if seekable && saved.size != stat.size {
 +            guard sample(path: file.path, length: saved.completed, identity: stat.identity) == saved.sample
 +            else { return nil }
@@ -1455,6 +1773,16 @@ index 0000000..8d98361
 +        }
 +        guard claims.restore(saved.keys, for: file.fileID) else { return nil }
 +        file.parser = parser
++        if seekable, file.family == .codex, let sample = saved.resumeRate,
++           sample.ended >= now - SpeedEngine.fallbackWindowMs, sample.ended <= now {
++            // An unchanged weekly read skips parser reconstruction.
++            if !live && saved.completed == stat.size {
++                resumeRate = sample
++            } else if sample.modelDigest == nil || parser.state.model == nil || sample.modelDigest == parser.state.model.map(UsageDisk.digest) {
++                resumeRate = sample
++                sampleModel = parser.state.model
++            }
++        }
 +        let cutoff = Self.cutoff(now: now)
 +        days = saved.days.filter { $0.start >= cutoff }
 +        lastSave = saved.when
@@ -1474,6 +1802,12 @@ index 0000000..8d98361
 +            return
 +        }
 +        if seekable {
++            if row.source == .codex, row.endMs >= now - SpeedEngine.fallbackWindowMs,
++               row.endMs >= (resumeRate?.ended ?? .min), let sample = row.liveOutputSample {
++                sampleModel = row.model
++                resumeRate = ResumeRate(ended: row.endMs, rate: sample.rate,
++                                        modelDigest: row.model.map(UsageDisk.digest))
++            }
 +            accumulate(row)
 +        } else {
 +            pending[row.key] = row
@@ -1545,7 +1879,9 @@ index 0000000..8d98361
 +            version: FileSnapshot.format, file: fileKey, zone: zone, size: stat.size,
 +            modified: stat.modifiedNs, changed: stat.changedNs,
 +            completed: offset, sample: digest, when: now, days: days, keys: keys,
-+            position: seekable ? file.parser.codexPosition : nil)
++            position: seekable ? file.parser.codexPosition : nil,
++            resumeRate: resumeRate,
++            activeDatabase: file.family == .antigravity ? file.state.phase != .idle : nil)
 +        if UsageDisk.save(saved, to: url) {
 +            lastSave = now
 +            previousSample = (offset, digest)
@@ -1554,7 +1890,7 @@ index 0000000..8d98361
 +    }
 +}
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift b/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
-index dea3b10..c1ec3b5 100644
+index dea3b10..b7c3e3c 100644
 --- a/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
 +++ b/macos/Sources/AgentSpeedCore/Parsing/CodexLine.swift
 @@ -1,7 +1,7 @@
@@ -1566,16 +1902,18 @@ index dea3b10..c1ec3b5 100644
      var input = 0
      var cached = 0
      var cacheWrite = 0
-@@ -55,7 +55,7 @@ enum CodexLineKind: Equatable, Sendable {
+@@ -54,8 +54,9 @@ enum CodexLineKind: Equatable, Sendable {
+     case turnContext(model: String?, cwd: String?)
      case input
      case output
++    case reasoningCompleted
      case agentMessage(recipient: String?)
 -    indirect case modernUsage(responseId: String?, threadId: String?, usage: CodexRawUsage)
 +    indirect case modernUsage(responseId: String?, threadId: String?, model: String?, usage: CodexRawUsage)
      /// `event_msg` / `token_count`; `info` is nil when it is null or missing.
      indirect case legacyUsage(threadId: String?, info: CodexLegacyInfo?)
      case turnEnded
-@@ -204,8 +204,9 @@ enum CodexLineExtractor {
+@@ -204,8 +205,9 @@ enum CodexLineExtractor {
          case 1:
              return .turnContext(model: payload?.model, cwd: payload?.cwd)
          case 2:
@@ -1587,11 +1925,20 @@ index dea3b10..c1ec3b5 100644
          case 3:
              guard let payload, let type = payload.type else { return .other }
              switch type {
+@@ -231,7 +233,7 @@ enum CodexLineExtractor {
+             case "agent_message":
+                 return .agentMessage(recipient: payload.recipient)
+             case "reasoning":
+-                return .output
++                return .reasoningCompleted
+             default:
+                 return type.hasSuffix("_call") ? .output : .other
+             }
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift b/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
-index 5fc3e56..07d9fbe 100644
+index 5fc3e56..1817b3b 100644
 --- a/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
 +++ b/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift
-@@ -12,6 +12,52 @@ struct CodexParser: Sendable {
+@@ -12,8 +12,56 @@ struct CodexParser: Sendable {
      private var myAgentPath = CodexParser.defaultAgentPath
      private var pendingStartMs: Int64?
      private var streaming = false
@@ -1602,7 +1949,7 @@ index 5fc3e56..07d9fbe 100644
 +
 +    var position: CodexPosition {
 +        CodexPosition(header: headerOffset, context: contextOffset, quota: quotaOffset, pendingStart: pendingStartMs,
-+                      firstOutput: firstOutputMs, streaming: streaming, modern: sawModernUsage,
++                      firstOutput: firstOutputMs, reasoningEnd: reasoningEndMs, streaming: streaming, modern: sawModernUsage,
 +                      legacy: previousLegacyTotals, phase: state.phase, since: state.phaseSinceMs,
 +                      inFlight: state.inFlightStartMs, lastLine: state.lastLineMs)
 +    }
@@ -1632,19 +1979,23 @@ index 5fc3e56..07d9fbe 100644
 +        }
 +        pendingStartMs = saved.pendingStart
 +        firstOutputMs = saved.firstOutput
++        reasoningEndMs = saved.reasoningEnd
 +        streaming = saved.streaming
 +        sawModernUsage = saved.modern
 +        previousLegacyTotals = saved.legacy
 +        state.phase = saved.phase
 +        state.phaseSinceMs = saved.since
-+        state.inFlightStartMs = saved.inFlight
++        state.inFlightStartMs = saved.streaming ? (saved.reasoningEnd ?? saved.firstOutput) : nil
 +        state.lastLineMs = saved.lastLine
 +        return true
 +    }
      /// The output line that started the streaming response (METRICS 4.2).
      private var firstOutputMs: Int64?
++    private var reasoningEndMs: Int64?
      private var sawModernUsage = false
-@@ -80,6 +126,7 @@ struct CodexParser: Sendable {
+     private var previousLegacyTotals: CodexRawUsage?
+     /// `model_provider` of the first `session_meta` (METRICS 3.2).
+@@ -80,6 +128,7 @@ struct CodexParser: Sendable {
              // Only the first session_meta applies; sub-agent files copy their parent's right after their own.
              guard state.thread == nil else { return }
              state.noteLine(at: timestamp)
@@ -1652,7 +2003,7 @@ index 5fc3e56..07d9fbe 100644
              state.thread = SessionThread(id: meta.id, parentId: meta.parentThreadId, createdMs: timestamp)
              if let cwd = meta.cwd { state.setProject(fromWorkingDirectory: cwd) }
              myAgentPath = meta.agentPath ?? Self.defaultAgentPath
-@@ -121,7 +168,7 @@ struct CodexParser: Sendable {
+@@ -121,7 +170,7 @@ struct CodexParser: Sendable {
              return
  
          case .turnContext(let model, let cwd):
@@ -1661,9 +2012,22 @@ index 5fc3e56..07d9fbe 100644
              if let cwd { state.setProject(fromWorkingDirectory: cwd) }
  
          case .input:
-@@ -136,11 +183,13 @@ struct CodexParser: Sendable {
+@@ -131,16 +180,23 @@ struct CodexParser: Sendable {
+             // A mailbox input marks a possible request start; an orchestrator may receive it while blocked.
+             if recipient == myAgentPath, !streaming { pendingStartMs = timestamp }
+ 
+-        case .output:
+-            if !streaming { firstOutputMs = timestamp }
++        case .reasoningCompleted, .output:
++            // Codex writes completed items, not deltas. Only the first reasoning
++            // item's end can bound the start of subsequent non-reasoning output.
++            if !streaming {
++                firstOutputMs = timestamp
++                if case .reasoningCompleted = line.kind { reasoningEndMs = timestamp }
++            }
              streaming = true
-             state.setPhase(.generating, at: timestamp, inFlightStartMs: pendingStartMs ?? timestamp)
+-            state.setPhase(.generating, at: timestamp, inFlightStartMs: pendingStartMs ?? timestamp)
++            state.setPhase(.generating, at: timestamp, inFlightStartMs: reasoningEndMs ?? firstOutputMs)
  
 -        case .modernUsage(let responseId, let threadId, let usage):
 +        case .modernUsage(let responseId, let threadId, let model, let usage):
@@ -1677,7 +2041,15 @@ index 5fc3e56..07d9fbe 100644
  
          case .legacyUsage(let threadId, let info):
              if sawModernUsage {
-@@ -180,6 +229,7 @@ struct CodexParser: Sendable {
+@@ -165,6 +221,7 @@ struct CodexParser: Sendable {
+         case .turnEnded:
+             state.setPhase(.idle, at: timestamp)
+             pendingStartMs = nil
++            reasoningEndMs = nil
+             streaming = false
+ 
+         case .other:
+@@ -180,29 +237,33 @@ struct CodexParser: Sendable {
              if !line.windows.isEmpty { quotaLines?.append(line) }
          }
          guard !windows.isEmpty, timestamp > quota?.observedMs ?? .min else { return }
@@ -1685,7 +2057,19 @@ index 5fc3e56..07d9fbe 100644
          quota = QuotaSnapshot(source: .codex, observedMs: timestamp, windows: windows)
      }
  
-@@ -196,13 +246,14 @@ struct CodexParser: Sendable {
+     private mutating func markInput(at timestamp: Int64) {
+         guard !streaming else { return }
+         pendingStartMs = timestamp
+-        state.setPhase(.generating, at: timestamp, inFlightStartMs: timestamp)
++        reasoningEndMs = nil
++        state.setPhase(.generating, at: timestamp)
+     }
+ 
+     private mutating func finishWithoutUsage(at timestamp: Int64) {
+         pendingStartMs = timestamp
+         streaming = false
++        reasoningEndMs = nil
+         state.setPhase(.tools, at: timestamp)
      }
  
      /// `modes`: a snapshot of the context, plus the response's own request facts.
@@ -1693,7 +2077,8 @@ index 5fc3e56..07d9fbe 100644
 +    private mutating func complete(key: String, usage: TokenUsage, modes: ExecutionModes,
 +                                   responseModel: String? = nil, at timestamp: Int64,
                                     emit: (ResponseUpsert) -> Void) {
-         let record = ResponseRecord(
+-        let record = ResponseRecord(
++        var record = ResponseRecord(
              key: key,
              source: .codex,
              agentId: agentId,
@@ -1702,6 +2087,14 @@ index 5fc3e56..07d9fbe 100644
              startMs: pendingStartMs,
              endMs: timestamp,
              usage: usage,
+@@ -210,6 +271,7 @@ struct CodexParser: Sendable {
+             modes: modes,
+             firstMs: streaming ? firstOutputMs : nil
+         )
++        record.displayStartMs = reasoningEndMs
+         finishWithoutUsage(at: timestamp)
+         emit(ResponseUpsert(record: record, isCompletion: true))
+     }
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/Deduper.swift b/macos/Sources/AgentSpeedCore/Parsing/Deduper.swift
 index 001080a..83e3642 100644
 --- a/macos/Sources/AgentSpeedCore/Parsing/Deduper.swift
@@ -1800,6 +2193,20 @@ index 571dcf2..b73678c 100644
          let ones: UInt64 = 0x0101_0101_0101_0101
          let high: UInt64 = 0x8080_8080_8080_8080
          let quote = word ^ (ones &* 0x22)
+diff --git a/macos/Sources/AgentSpeedCore/Parsing/ParserTypes.swift b/macos/Sources/AgentSpeedCore/Parsing/ParserTypes.swift
+index 721a447..f13196c 100644
+--- a/macos/Sources/AgentSpeedCore/Parsing/ParserTypes.swift
++++ b/macos/Sources/AgentSpeedCore/Parsing/ParserTypes.swift
+@@ -12,6 +12,9 @@ public struct ResponseRecord: Equatable, Hashable, Sendable {
+     public var endMs: Int64
+     /// When the response's first content was written (METRICS 3.3); nil for sources whose logs do not say.
+     public var firstMs: Int64?
++    /// Timing hints for display only. Keep the receipt's full usage and request interval for accounting.
++    var displayStartMs: Int64?
++    var responseTokens: Int?
+     public var usage: TokenUsage
+     public var requestCount: Int
+     public var modes: ExecutionModes
 diff --git a/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift b/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift
 index 390f121..046a531 100644
 --- a/macos/Sources/AgentSpeedCore/Parsing/TranscriptParser.swift

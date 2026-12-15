@@ -12,6 +12,9 @@ public struct ResponseRecord: Equatable, Hashable, Sendable {
     public var endMs: Int64
     /// When the response's first content was written (METRICS 3.3); nil for sources whose logs do not say.
     public var firstMs: Int64?
+    /// Timing hints for display only. Keep the receipt's full usage and request interval for accounting.
+    var displayStartMs: Int64?
+    var responseTokens: Int?
     public var usage: TokenUsage
     public var requestCount: Int
     public var modes: ExecutionModes

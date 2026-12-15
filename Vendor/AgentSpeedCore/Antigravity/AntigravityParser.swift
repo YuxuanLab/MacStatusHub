@@ -147,10 +147,16 @@ struct AntigravityParser: Sendable {
         }
         if AntigravityStep.failedStatuses.contains(row.status) { startMs = nil }
         let claim = deduper.claim(key, for: fileID)
-        let record = ResponseRecord(
+        var record = ResponseRecord(
             key: key, source: .antigravity, agentId: agentId, model: model(forStep: row.idx), startMs: startMs,
             endMs: endMs, usage: usage.tokens, isFinal: true, modes: modes(forStep: row.idx, usage: usage)
         )
+        // 'started' can be the end of the step. Use the actual viewable
+        // boundary only with a generation end, never a later tool completion.
+        if metadata.finishedGeneratingMs != nil || metadata.lastCompletedChunkMs != nil {
+            record.displayStartMs = metadata.viewableMs
+        }
+        if usage.response > 0 { record.responseTokens = Int(usage.response) }
         let previous = emitted[key]
         emitted[key] = Emitted(idx: row.idx, usage: usage, record: record)
         if previous?.record != record { emit(ResponseUpsert(record: record, isCompletion: claim == .new)) }
@@ -234,7 +240,10 @@ struct AntigravityParser: Sendable {
         switch latest.stepType {
         case AntigravityStep.plannerResponse:
             if open {
-                state.setPhase(.generating, at: at, inFlightStartMs: latest.metadata.createdMs)
+                let visible = latest.metadata.viewableMs.flatMap { timestamp in
+                    timestamp >= (latest.metadata.createdMs ?? timestamp) ? timestamp : nil
+                }
+                state.setPhase(.generating, at: at, inFlightStartMs: visible)
             } else {
                 state.setPhase(.idle, at: at)
             }
@@ -242,13 +251,13 @@ struct AntigravityParser: Sendable {
             if AntigravityStep.failedStatuses.contains(latest.status) {
                 state.setPhase(.idle, at: at)
             } else {
-                state.setPhase(.generating, at: at, inFlightStartMs: latest.metadata.createdMs)
+                state.setPhase(.generating, at: at)
             }
         default:
             if open {
                 state.setPhase(.tools, at: at)
             } else if latest.status == AntigravityStep.done {
-                state.setPhase(.generating, at: at, inFlightStartMs: latest.metadata.completedMs ?? latest.metadata.createdMs)
+                state.setPhase(.generating, at: at)
             } else {
                 state.setPhase(.idle, at: at)
             }

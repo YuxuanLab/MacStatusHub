@@ -104,6 +104,11 @@ final class TranscriptSession {
     private let usageOnly: UsageLedger?
     private(set) var roots: [Root]
     private var files: [String: TrackedFile] = [:]
+    // A resumed Codex thread still writes to its original (possibly months-old) file.
+    // macOS may defer the file event until the writer closes its descriptor.
+    private static let resumeChecksPerTick = 64
+    private var codexPaths: [String]?
+    private var resumeCursor = 0
     /// Incremental directory walks, by root path.
     private var indexes: [String: DirectoryIndex] = [:]
     private var deduper = Deduper()
@@ -664,7 +669,31 @@ final class TranscriptSession {
         for file in open.prefix(open.count - Self.maxOpenDatabases) { file.reader.closeConnection() }
     }
 
-    /// The 1-second fallback: stat files modified in the last two minutes.
+    /// Rotate through dormant, appendable Codex sessions on the existing timer.
+    /// Only stat paths already discovered. Hot files have their own check below.
+    private func pollResumedCodex(nowMs: Int64) -> Bool {
+        guard configuration.usageCacheDirectory != nil, enabledSources.contains(.codex) else { return false }
+        if codexPaths == nil {
+            codexPaths = files.values.compactMap { file in
+                guard file.family == .codex, file.path.hasSuffix(".jsonl"),
+                      !file.root.hasSuffix("/archived_sessions") else { return nil }
+                return file.path
+            }.sorted()
+        }
+        guard let paths = codexPaths, !paths.isEmpty else { return false }
+        var changed = false
+        for _ in 0..<min(Self.resumeChecksPerTick, paths.count) {
+            if resumeCursor >= paths.count { resumeCursor = 0 }
+            let path = paths[resumeCursor]
+            resumeCursor += 1
+            guard let file = files[path], nowMs - file.lastStat.modifiedMs > Self.hotWindowMs,
+                  let stat = FileStat.lstat(path), stat.isRegularFile, file.hasChanged(comparedTo: stat) else { continue }
+            changed = read(file, live: true) || changed
+        }
+        return changed
+    }
+
+    /// The 1-second fallback: stat hot files and a bounded slice of older Codex files.
     @discardableResult
     func pollRecentFiles(nowMs: Int64) -> Bool {
         var changed = false
@@ -686,6 +715,7 @@ final class TranscriptSession {
             }
             if file.hasChanged(comparedTo: stat) { changed = read(file, live: true) || changed }
         }
+        changed = pollResumedCodex(nowMs: nowMs) || changed
         changed = readDirtyDatabases() || changed
         closeIdleDatabases(nowNs: DispatchTime.now().uptimeNanoseconds)
         return changed
@@ -824,6 +854,19 @@ final class TranscriptSession {
            file.wasRead || file.lastStat.modifiedMs < todayStartMs - Self.startupLookbackMs {
             guard file.hasChanged(comparedTo: now) || file.isDirty else { return false }
             let old = file.lastStat
+            if !file.wasRead, file.family == .codex, file.path.hasSuffix(".jsonl"),
+               old.identity == now.identity, now.size > old.size, now.isRegularFile {
+                // The original seed skipped this dormant file entirely. It owns no counts yet.
+                // Restore this file alone so the other active models keep their speed references.
+                file.lastStat = now
+                file.reader = TranscriptReader(path: file.path, start: .beginning, maxLineBytes: limits.maxLineBytes)
+                var summary = SeedSummary()
+                let wasReplaying = replaying
+                replaying = true
+                defer { replaying = wasReplaying }
+                streamSeed(file, summary: &summary)
+                return true
+            }
             if !file.wasRead || file.restoredWholeFile || old.identity != now.identity || now.size < old.size ||
                 (now.size == old.size && now.modifiedNs == old.modifiedNs && now.changedNs != old.changedNs) ||
                 (!file.family.isDatabase && now.size == old.size && now.modifiedNs != old.modifiedNs) ||
@@ -1026,6 +1069,11 @@ final class TranscriptSession {
             }
         }
         var output = engine.advance(nowMs: nowMs, todayStartMs: todayStartMs, emitsEvents: emitsEvents, subsets: subsets)
+        for index in output.agents.indices where output.agents[index].phase != .idle
+            && output.agents[index].recentSpeed == nil && output.agents[index].agent.source == .codex {
+            let agent = output.agents[index].agent
+            output.agents[index].recentSpeed = files[agent.id]?.checkpoint?.displayReference(now: nowMs, model: agent.model)
+        }
         if cachedDay == todayStartMs {
             for (source, totals) in cachedToday {
                 output.today.addCached(totals)
@@ -1298,12 +1346,14 @@ final class TranscriptSession {
             tracked.checkpoint = UsageCheckpoint(file: tracked, directory: directory)
         }
         if spendSink != nil, family == .codex { tracked.collectsQuotaLines = true }
+        if family == .codex { codexPaths = nil }
         files[file.path] = tracked
         return tracked
     }
 
     private func untrack(_ path: String) {
         guard let file = files.removeValue(forKey: path) else { return }
+        if file.family == .codex { codexPaths = nil }
         if file.wasRead && file.checkpoint != nil { needsUsageRebuild = true }
         removedMalformedLines += file.state.malformedLines
         unreadablePaths.remove(path)

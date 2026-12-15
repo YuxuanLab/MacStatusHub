@@ -189,7 +189,7 @@ enum Page: String, CaseIterable {
         let hint = view.text(232, 10, 160, 40, "", 14, .medium, Palette.muted, .right)
         if route == .prefs {
             let version =
-                Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.15"
+                Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.18"
             bind { d in hint.show(d.releases.newer ? "公开版有更新" : BuildProfile.name + " " + version) }
             view.button(402, 11, 38, 38, "", "checkmark.circle.fill", Palette.accent, help: "完成") {
                 [weak self] in self?.back()
@@ -285,7 +285,11 @@ enum Page: String, CaseIterable {
             guard item != previous else { return }
             previous = item
             dot.isHidden = !item.active
-            let light = item.rate == nil ? Palette.amber : Palette.good
+            let light = item.rate == nil || item.reference != nil ? Palette.amber : Palette.good
+            speed.toolTip =
+                item.reference != nil
+                ? "近期参考速度，未计入实时速度或曲线。"
+                : (item.rate == nil ? nil : "最近 3 秒的输出均速，≈ 表示估算。")
             if light != led.fill {
                 led.fill = light
                 led.needsDisplay = true
@@ -315,12 +319,15 @@ enum Page: String, CaseIterable {
                 }
             }
             if let rate = item.rate {
-                if speed.stringValue != rate + " tok/s" {
+                if speed.stringValue != rate + " tok/s"
+                    || speed.textColor != (item.reference == nil ? Palette.ink : Palette.muted)
+                {
+                    speed.textColor = item.reference == nil ? Palette.ink : Palette.muted
                     let text = NSMutableAttributedString(
                         string: rate,
                         attributes: [
                             .font: NSFont.monospacedDigitSystemFont(ofSize: 18, weight: .semibold),
-                            .foregroundColor: Palette.ink,
+                            .foregroundColor: item.reference == nil ? Palette.ink : Palette.muted,
                         ])
                     text.append(
                         NSAttributedString(

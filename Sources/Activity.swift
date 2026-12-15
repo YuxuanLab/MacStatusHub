@@ -84,6 +84,7 @@ struct SourceLine: Equatable {
     var model: String?
     var active = false
     var rate: String?
+    var reference: Double?
     var note = "空闲"
     var totals = TokenTotals()
     var last: Date?
@@ -124,6 +125,13 @@ struct SourceLine: Equatable {
     var sum = TokenTotals()
     var snapshotDate = Date.distantPast
     var totalRate: Double = 0
+    // Historical hints are display-only. Never add them to live traffic,
+    // pass them to the trend chart, or enable the faster sampling timer.
+    var referenceRate: Double? {
+        guard enabled, started, totalRate == 0 else { return nil }
+        let sum = sources.reduce(0.0) { $0 + ($1.reference ?? 0) }
+        return sum.isFinite && sum > 0 ? sum : nil
+    }
     var estimated = false
     var started = false
     var issue: String?
@@ -304,9 +312,9 @@ struct SourceLine: Equatable {
     private var lastCheck = Date.distantPast
     private var lockout = Date.distantPast
     private var authFile: URL { QuotaSignIn.codexFile }
-    #if CHECKS && !PERSONAL
+    #if CHECKS
         var previewEnabled = false
-        var enabled: Bool { previewEnabled }
+        var enabled: Bool { previewEnabled || monitor.isRunning }
     #else
         var enabled: Bool { monitor.isRunning }
     #endif
@@ -315,11 +323,12 @@ struct SourceLine: Equatable {
         guard enabled else { return "已停用" }
         if !started { return "读取中" }
         if totalRate > 0 { return (estimated ? "≈" : "") + Format.speed(totalRate) }
+        if let referenceRate { return "参考 " + Format.speed(referenceRate) }
         if sources.contains(where: { $0.active }) { return "等待中" }
         return "空闲"
     }
     var compact: String {
-        totalRate > 0 ? speedLabel + " t/s" : speedLabel
+        totalRate > 0 || referenceRate != nil ? speedLabel + " t/s" : speedLabel
     }
     func start() {
         if token == nil {
@@ -450,7 +459,12 @@ struct SourceLine: Equatable {
                 observed[kind] = live
                 line.rate = (s.liveEstimated.output > 0 ? "≈" : "") + Format.speed(live)
             }
-            if s.activeAgents > 0 {
+            let waiting =
+                (kind == .codex || kind == .antigravity) && s.activeAgents > 0
+                && !active.contains { $0.phase == .generating && $0.inFlightSince != nil }
+            if waiting {
+                line.note = "等待输出"
+            } else if s.activeAgents > 0 {
                 line.note = live > 0 ? (s.activeAgents > 1 ? "\(s.activeAgents) 路生成" : "生成中") : "等待用量"
             } else if active.contains(where: { $0.phase == .tools }) {
                 line.note = "工具执行中"
@@ -462,6 +476,24 @@ struct SourceLine: Equatable {
                 line.note = Format.time(last) + " 完成"
             } else if s.today.requests > 0 {
                 line.note = "已完成"
+            }
+            if kind == .codex || kind == .antigravity, live == 0, s.enabled, s.available,
+                !snap.warnings.contains(.unsupportedFormat(kind))
+            {
+                let reference = active.reduce(0.0) { sum, agent in
+                    let age = snap.timestamp.timeIntervalSince(agent.lastActivity)
+                    guard age >= 0, age <= 300, let value = agent.recentSpeed,
+                        value.isFinite, value > 0
+                    else { return sum }
+                    return sum + value
+                }
+                if reference > 0, reference.isFinite {
+                    line.reference = reference
+                    line.rate = Format.speed(reference)
+                    line.note = (s.activeAgents > 0 ? "等待" : "工具中") + " · 近期参考"
+                } else if s.activeAgents > 0 {
+                    line.note = "等待用量"
+                }
             }
             if kind == .claudeCode {
                 let origin = leader?.source ?? timed?.source

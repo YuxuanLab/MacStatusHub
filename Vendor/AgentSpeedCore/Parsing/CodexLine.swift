@@ -54,6 +54,7 @@ enum CodexLineKind: Equatable, Sendable {
     case turnContext(model: String?, cwd: String?)
     case input
     case output
+    case reasoningCompleted
     case agentMessage(recipient: String?)
     indirect case modernUsage(responseId: String?, threadId: String?, model: String?, usage: CodexRawUsage)
     /// `event_msg` / `token_count`; `info` is nil when it is null or missing.
@@ -232,7 +233,7 @@ enum CodexLineExtractor {
             case "agent_message":
                 return .agentMessage(recipient: payload.recipient)
             case "reasoning":
-                return .output
+                return .reasoningCompleted
             default:
                 return type.hasSuffix("_call") ? .output : .other
             }

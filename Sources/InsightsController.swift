@@ -136,7 +136,7 @@ import AppKit
 
 @MainActor final class ReleaseReader {
     static let current =
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.15"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.18"
     static let link = URL(string: "https://github.com/YuxuanLab/MacStatusHub/releases/latest")!
     private var task: Task<Void, Never>?
     private var generation = 0

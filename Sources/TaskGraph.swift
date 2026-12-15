@@ -8,7 +8,7 @@ import AppKit
         bind { d in graph.update(d.activity) }
         agentList(y: Page.listTop(activity.selection.groups.count), all: true)
         view.text(
-            22, view.bounds.height - 37, 412, 29, "≈ 表示估算速度。未收到输出速率的时段留空。", 13.5, .regular, Palette.muted)
+            22, view.bounds.height - 37, 412, 29, "≈ 表示估算。近期参考速度不计入实时曲线。", 13.5, .regular, Palette.muted)
     }
 }
 
@@ -18,6 +18,7 @@ import AppKit
     private var labels = [NSTextField]()
     private var lastPoint: RateHistory.Point?
     private var lastSecond = -1
+    private var rateTitle: NSTextField!
     private var rate: NSTextField!
     private var total: NSTextField!
     private var empty: NSTextField!
@@ -27,7 +28,7 @@ import AppKit
                 x: 14, y: Page.header, width: Page.width - 28,
                 height: Page.listTop(groups.count) - Page.header - 12),
             Palette.card, 17)
-        text(16, 10, 210, 24, "总输出速度", 14, .medium, Palette.muted)
+        rateTitle = text(16, 10, 210, 24, "总输出速度", 14, .medium, Palette.muted)
         rate = text(16, 34, 232, 40, "", 28, .semibold, Palette.ink, .left, mono: true)
         text(256, 10, 156, 24, "近 1 分钟", 14, .medium, Palette.muted, .right)
         total = text(243, 39, 169, 30, "", 13.5, .medium, Palette.muted, .right)
@@ -52,7 +53,13 @@ import AppKit
     }
     required init?(coder: NSCoder) { fatalError() }
     func update(_ activity: Activity) {
-        rate.show(activity.totalRate > 0 ? activity.speedLabel + " tok/s" : activity.speedLabel)
+        if let reference = activity.referenceRate {
+            rateTitle.show("近期参考速度")
+            rate.show(Format.speed(reference) + " tok/s")
+        } else {
+            rateTitle.show("总输出速度")
+            rate.show(activity.totalRate > 0 ? activity.speedLabel + " tok/s" : activity.speedLabel)
+        }
         total.show(
             activity.started && activity.enabled ? "今日 " + Format.count(activity.sum.requests) + " 次调用" : "")
         let time = Date()

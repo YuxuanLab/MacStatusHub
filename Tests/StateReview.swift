@@ -4,6 +4,7 @@ import AppKit
 @MainActor extension HubApp {
     func verifyStateFixes() {
         verifyDeepSeekInput()
+        verifyPendingRates()
         verifyWeekRecovery()
         let fixture = Dashboard(activity)
         let oldChoice = activity.quotaChoice
@@ -363,5 +364,69 @@ import AppKit
         reader.accept(damaged, selection: pick, directory: nil, now: now)
         precondition(reader.summary?.fallback == false && reader.summary?.days[6].total == 10)
         print("PASS verified week, late history, partial recovery, midnight and scope reset")
+    }
+}
+
+@MainActor extension HubApp {
+    private func verifyPendingRates() {
+        let a = Activity(selection: SourceSelection([.codex, .antigravity]))
+        a.previewEnabled = true
+        let now = Date()
+        var s = SpeedSnapshot.empty
+        s.timestamp = now
+        s.state = .running
+        for (kind, value) in [(SourceKind.codex, 40.0), (.antigravity, 138.5)] {
+            s.agents.append(
+                AgentStatus(
+                    id: kind.rawValue, source: kind, project: "test", model: "test-model", phase: .generating,
+                    isSubagent: false, live: .zero, recentSpeed: value, lastActivity: now))
+            s.sources.append(
+                SourceStatus(
+                    kind: kind, enabled: true, rootPath: "", available: true, sessionCount: 1, live: .zero,
+                    today: TokenTotals(requests: 1, input: 5, output: 10), activeAgents: 1))
+        }
+        a.update(s)
+        precondition(a.referenceRate == 178.5 && a.compact.hasPrefix("参考 ") && a.compact.hasSuffix(" t/s"))
+        precondition(a.sources.allSatisfy { $0.reference != nil && $0.rate != nil && $0.note.contains("参考") })
+        precondition(a.rateHistory.points.isEmpty && a.totalRate == 0)
+        let dashboard = Dashboard(a)
+        dashboard.home()
+        dashboard.render(.agents)
+        precondition(
+            dashboard.view.subviews.flatMap(\.subviews).compactMap { ($0 as? NSTextField)?.stringValue }
+                .contains("近期参考速度"))
+        s.live = Rate(output: 40)
+        s.sources[0].live = s.live
+        s.agents[0].live = s.live
+        s.agents[0].inFlightSince = now
+        a.update(s)
+        dashboard.refresh()
+        precondition(a.referenceRate == nil && a.compact == "40 t/s" && a.sources[1].reference == 138.5)
+        precondition(a.rateHistory.points.last?.rates == [.codex: 40])
+        s.live = .zero
+        s.sources[0].live = .zero
+        s.agents[0].live = .zero
+        s.agents[0].phase = .tools
+        s.sources[0].activeAgents = 0
+        s.agents[1].phase = .idle
+        s.sources[1].activeAgents = 0
+        s.timestamp = now.addingTimeInterval(5)
+        a.update(s)
+        precondition(
+            a.referenceRate == 40 && a.sources[0].note.contains("工具") && a.sources[1].reference == nil)
+        s.agents[0].recentSpeed = nil
+        a.update(s)
+        precondition(a.referenceRate == nil && a.sources[0].rate == nil)
+        s.agents[0].recentSpeed = 40
+        s.timestamp = now.addingTimeInterval(301)
+        a.update(s)
+        precondition(a.referenceRate == nil && !a.compact.contains("参考"))
+        s.agents[0].phase = .idle
+        a.update(s)
+        precondition(a.compact == "空闲")
+        a.stop()
+        print(
+            "PASS waiting pair, mixed live/reference, tool execution, graph exclusion, no sample, expiry and idle"
+        )
     }
 }

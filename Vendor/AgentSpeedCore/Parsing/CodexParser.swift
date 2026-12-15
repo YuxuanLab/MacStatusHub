@@ -19,7 +19,7 @@ struct CodexParser: Sendable {
 
     var position: CodexPosition {
         CodexPosition(header: headerOffset, context: contextOffset, quota: quotaOffset, pendingStart: pendingStartMs,
-                      firstOutput: firstOutputMs, streaming: streaming, modern: sawModernUsage,
+                      firstOutput: firstOutputMs, reasoningEnd: reasoningEndMs, streaming: streaming, modern: sawModernUsage,
                       legacy: previousLegacyTotals, phase: state.phase, since: state.phaseSinceMs,
                       inFlight: state.inFlightStartMs, lastLine: state.lastLineMs)
     }
@@ -49,17 +49,19 @@ struct CodexParser: Sendable {
         }
         pendingStartMs = saved.pendingStart
         firstOutputMs = saved.firstOutput
+        reasoningEndMs = saved.reasoningEnd
         streaming = saved.streaming
         sawModernUsage = saved.modern
         previousLegacyTotals = saved.legacy
         state.phase = saved.phase
         state.phaseSinceMs = saved.since
-        state.inFlightStartMs = saved.inFlight
+        state.inFlightStartMs = saved.streaming ? (saved.reasoningEnd ?? saved.firstOutput) : nil
         state.lastLineMs = saved.lastLine
         return true
     }
     /// The output line that started the streaming response (METRICS 4.2).
     private var firstOutputMs: Int64?
+    private var reasoningEndMs: Int64?
     private var sawModernUsage = false
     private var previousLegacyTotals: CodexRawUsage?
     /// `model_provider` of the first `session_meta` (METRICS 3.2).
@@ -178,10 +180,15 @@ struct CodexParser: Sendable {
             // A mailbox input marks a possible request start; an orchestrator may receive it while blocked.
             if recipient == myAgentPath, !streaming { pendingStartMs = timestamp }
 
-        case .output:
-            if !streaming { firstOutputMs = timestamp }
+        case .reasoningCompleted, .output:
+            // Codex writes completed items, not deltas. Only the first reasoning
+            // item's end can bound the start of subsequent non-reasoning output.
+            if !streaming {
+                firstOutputMs = timestamp
+                if case .reasoningCompleted = line.kind { reasoningEndMs = timestamp }
+            }
             streaming = true
-            state.setPhase(.generating, at: timestamp, inFlightStartMs: pendingStartMs ?? timestamp)
+            state.setPhase(.generating, at: timestamp, inFlightStartMs: reasoningEndMs ?? firstOutputMs)
 
         case .modernUsage(let responseId, let threadId, let model, let usage):
             sawModernUsage = true
@@ -214,6 +221,7 @@ struct CodexParser: Sendable {
         case .turnEnded:
             state.setPhase(.idle, at: timestamp)
             pendingStartMs = nil
+            reasoningEndMs = nil
             streaming = false
 
         case .other:
@@ -236,12 +244,14 @@ struct CodexParser: Sendable {
     private mutating func markInput(at timestamp: Int64) {
         guard !streaming else { return }
         pendingStartMs = timestamp
-        state.setPhase(.generating, at: timestamp, inFlightStartMs: timestamp)
+        reasoningEndMs = nil
+        state.setPhase(.generating, at: timestamp)
     }
 
     private mutating func finishWithoutUsage(at timestamp: Int64) {
         pendingStartMs = timestamp
         streaming = false
+        reasoningEndMs = nil
         state.setPhase(.tools, at: timestamp)
     }
 
@@ -249,7 +259,7 @@ struct CodexParser: Sendable {
     private mutating func complete(key: String, usage: TokenUsage, modes: ExecutionModes,
                                    responseModel: String? = nil, at timestamp: Int64,
                                    emit: (ResponseUpsert) -> Void) {
-        let record = ResponseRecord(
+        var record = ResponseRecord(
             key: key,
             source: .codex,
             agentId: agentId,
@@ -261,6 +271,7 @@ struct CodexParser: Sendable {
             modes: modes,
             firstMs: streaming ? firstOutputMs : nil
         )
+        record.displayStartMs = reasoningEndMs
         finishWithoutUsage(at: timestamp)
         emit(ResponseUpsert(record: record, isCompletion: true))
     }

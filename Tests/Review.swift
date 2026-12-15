@@ -115,6 +115,35 @@ import AppKit
                 ])
         }
         activity.snapshotDate = now
+        do {
+            let saved = (activity.totalRate, activity.sources, activity.headline)
+            defer {
+                (activity.totalRate, activity.sources, activity.headline) = saved
+                dashboard.home()
+            }
+            activity.totalRate = 0
+            for i in 0...1 {
+                let value = i == 0 ? 40.0 : 138.5
+                activity.sources[i].reference = value
+                activity.sources[i].rate = Format.speed(value)
+                activity.sources[i].model = i == 0 ? "GPT-6.3 Astra" : "gemini-4-neon"
+                activity.sources[i].note = "等待 · 近期参考"
+            }
+            activity.headline = Array(activity.sources.prefix(2))
+            dashboard.home()
+            capture("pending-reference")
+            dashboard.render(.agents)
+            capture("pending-graph")
+            for level in [138.5, 999.0, 1001.0, 12345.0] {
+                activity.sources[1].reference = level
+                let col = MenuGraphic.columns(hw, activity).first { $0.role == .ai }!
+                precondition(col.top.contains("参考"))
+                for part in MenuGraphic.runs(col, 0) {
+                    precondition(part.x >= 19 && part.x + part.width <= col.width)
+                }
+            }
+            print("PASS pending rates and status text fit menu bar")
+        }
         verifyStateFixes()
         verifySourceSelections { name, v in
             v.layoutSubtreeIfNeeded()

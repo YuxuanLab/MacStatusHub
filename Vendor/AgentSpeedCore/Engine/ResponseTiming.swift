@@ -27,21 +27,61 @@ enum ResponseTiming {
     }
 }
 
+/// Non-reasoning output for the menu only. No changes to daily/weekly
+/// ledgers, request duration, charging, or the original response record.
+public struct LiveOutputSample: Sendable {
+    public let startMs: Int64
+    public let tokens: Int
+    public let segmented: Bool
+    public let estimated: Bool
+    public let durationMs: Int64
+    public var rate: Double { Double(tokens) * 1000 / Double(durationMs) }
+}
+
+extension ResponseRecord {
+    public var liveOutputSample: LiveOutputSample? {
+        guard isFinal, let sent = startMs, endMs >= sent else { return nil }
+        let split = source == .antigravity || source == .codex
+        let count = split ? max(0, usage.output - min(usage.output, max(0, usage.reasoning))) : usage.output
+        let tokens = responseTokens.flatMap { $0 > 0 && $0 <= usage.output ? $0 : nil } ?? count
+        guard tokens > 0 else { return nil }
+        // Buffered Codex records can all land at the same instant. A few
+        // milliseconds between completed items are not a reliable token clock.
+        let boundary = displayStartMs.flatMap { t -> Int64? in
+            guard split, t >= sent, t < endMs, endMs.subtractingReportingOverflow(t).overflow == false else { return nil }
+            if source == .codex && endMs - t < ResponseTiming.minDurationMs { return nil }
+            return t
+        }
+        let origin = boundary ?? sent
+        guard let start = ResponseTiming.effectiveStart(startMs: origin, endMs: endMs) else { return nil }
+        return LiveOutputSample(startMs: start, tokens: tokens, segmented: boundary != nil,
+            estimated: split && (source == .codex || boundary == nil || start != origin), durationMs: endMs - start)
+    }
+}
+
 /// A response with a valid interval, ready for speed math.
 struct TimedResponse: Sendable {
     let record: ResponseRecord
     let startMs: Int64
     var endMs: Int64 { record.endMs }
     var durationMs: Int64 { record.endMs - startMs }
-    var output: Double { Double(record.usage.output) }
+    let liveSample: LiveOutputSample?
+    var output: Double { Double(liveSample?.tokens ?? record.usage.output) }
     var total: Double { Double(record.usage.total) }
     /// Reasoning tokens, never more than the output (METRICS 6.9).
-    var reasoning: Double { Double(min(record.usage.reasoning, record.usage.output)) }
+    var reasoning: Double { liveSample == nil ? Double(min(record.usage.reasoning, record.usage.output)) : 0 }
 
-    init?(_ record: ResponseRecord) {
-        guard let start = ResponseTiming.effectiveStart(startMs: record.startMs, endMs: record.endMs) else { return nil }
+    init?(_ record: ResponseRecord, forLiveDisplay: Bool = false) {
         self.record = record
-        startMs = start
+        if forLiveDisplay && record.isFinal && (record.source == .codex || record.source == .antigravity) {
+            guard let sample = record.liveOutputSample else { return nil }
+            liveSample = sample
+            startMs = sample.startMs
+        } else {
+            guard let start = ResponseTiming.effectiveStart(startMs: record.startMs, endMs: record.endMs) else { return nil }
+            liveSample = nil
+            startMs = start
+        }
     }
 
     /// Spreads output and total tokens uniformly over one-second buckets in `firstSecond...lastSecond`.

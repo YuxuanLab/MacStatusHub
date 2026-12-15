@@ -1,5 +1,6 @@
 import AgentSpeedCore
 import Foundation
+import SQLite3
 
 // Tiny synthetic transcripts, written strictly inside the disposable fixture tree.
 func addCLISamples(_ root: URL, config: inout MonitorConfiguration) throws {
@@ -193,6 +194,8 @@ func verifyAdditionalQuotas(in root: URL) async throws {
     try verifyTestClient(at: root)
     try verifyLongCodexRows(in: root.appendingPathComponent("long-rows"))
     try await verifyUsageCache(root.appendingPathComponent("incremental"))
+    try verifyOutputIntervals(root.appendingPathComponent("output-intervals"))
+    try await verifyDormantThreads(root.appendingPathComponent("resume"))
 }
 
 func checkCLITiming(_ config: MonitorConfiguration) {
@@ -552,4 +555,150 @@ private func verifyLongCodexRows(in folder: URL) throws {
     protect.protect(&count, lines: &lines, issue: &issue, at: tomorrow)
     precondition(count == .zero)
     print("PASS saved day 80 protected from partial 10, genuine correction to 10, no cross-day carry")
+}
+
+/// Keep the writers open throughout the test. A client can continue a month-old
+/// conversation without closing its file or delivering a prompt FSEvents change.
+@MainActor func verifyDormantThreads(_ root: URL) async throws {
+    let fm = FileManager.default
+    let folder = root.appendingPathComponent("sessions")
+    let memo = root.appendingPathComponent("cache")
+    for path in [folder, memo] { try fm.createDirectory(at: path, withIntermediateDirectories: true) }
+    let stamp = ISO8601DateFormatter()
+    stamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let earlier = Date().addingTimeInterval(-3 * 86400)
+    func receipt(_ n: Int, _ at: Date) -> String {
+        #"{"timestamp":"\#(stamp.string(from:at))","type":"token_usage_record","payload":{"response_id":"sample-\#(n)","model":"test","usage":{"input_tokens":5,"output_tokens":100}}}"#
+            + "\n"
+    }
+    func input(_ at: Date) -> String {
+        #"{"timestamp":"\#(stamp.string(from:at))","type":"event_msg","payload":{"type":"task_started"}}"#
+            + "\n"
+    }
+    var handles = [FileHandle]()
+    defer { for handle in handles { try? handle.close() } }
+    for i in 0..<99 {
+        let file = folder.appendingPathComponent(String(format: "rollout-%03d.jsonl", i))
+        try Data(receipt(i, earlier).utf8).write(to: file)
+        try fm.setAttributes([.modificationDate: earlier], ofItemAtPath: file.path)
+        if i == 0 || i == 98 {
+            let writer = try FileHandle(forWritingTo: file)
+            try writer.seekToEnd()
+            handles.append(writer)
+        }
+    }
+    var config = MonitorConfiguration(enabledSources: [.codex], codexRoot: folder)
+    config.collectsToolMetrics = false
+    config.usageCacheDirectory = memo
+    let store = SpeedStore()
+    let monitor = LiveMonitor(store: store, configuration: config)
+    monitor.start()
+    defer { monitor.stop() }
+    let ready = Date().addingTimeInterval(4)
+    while Date() < ready {
+        if case .running = store.snapshot.state { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    guard case .running = store.snapshot.state else { fatalError("startup timeout") }
+    precondition(store.snapshot.today.requests == 0)
+    let began = Date()
+    let t = began.addingTimeInterval(-0.1)
+    for (i, writer) in handles.enumerated() {
+        let data = input(t.addingTimeInterval(-1)) + receipt(200 + i, t) + input(t)
+        try writer.write(contentsOf: Data(data.utf8))
+    }
+    while Date().timeIntervalSince(began) < 5
+        && (store.snapshot.today.requests != 2 || store.snapshot.live.output < 1)
+    {
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    let elapsed = Date().timeIntervalSince(began)
+    let s = store.snapshot
+    print(
+        "Resume latency", String(format: "%.2f", elapsed), "seconds, requests", s.today.requests, "output",
+        s.today.output, "speed", s.live.output)
+    precondition(s.today.requests == 2 && s.today.output == 200 && s.live.output > 0 && s.warnings.isEmpty)
+    precondition(s.sources.first(where: { $0.kind == .codex })?.live.output == s.live.output)
+    let files = try fm.contentsOfDirectory(at: memo, includingPropertiesForKeys: nil)
+    precondition(files.filter { $0.pathExtension == "usage" }.count == 2)
+    print("PASS two held writers resume across 99 dormant sessions, no unrelated history replay")
+}
+
+private func verifyOutputIntervals(_ root: URL) throws {
+    let fm = FileManager.default
+    let codex = root.appendingPathComponent("sessions")
+    let ag = root.appendingPathComponent("antigravity/conversations")
+    for url in [codex, ag] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+    let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(12 * 3600)
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    func line(_ offset: Double, _ kind: String, _ payload: String) -> String {
+        let ts = f.string(from: now.addingTimeInterval(offset))
+        return #"{"timestamp":"\#(ts)","type":"\#(kind)","payload":\#(payload)}"# + "\n"
+    }
+    let input = #"{"type":"task_started"}"#
+    let reasoning = #"{"type":"reasoning"}"#
+    let reply = #"{"type":"message","role":"assistant"}"#
+    func usage(_ id: Int) -> String {
+        #"{"response_id":"sample-\#(id)","usage":{"output_tokens":120,"reasoning_output_tokens":20}}"#
+    }
+    let session = codex.appendingPathComponent("rollout-speed.jsonl")
+    var rows = line(-100, "event_msg", input) + line(-43, "response_item", reasoning)
+    rows += line(-40.002, "response_item", reply) + line(-40, "token_usage_record", usage(1))
+    // A completed message appearing just before the receipt is not a first-token event.
+    rows +=
+        line(-30, "event_msg", input) + line(-20.003, "response_item", reply)
+        + line(-20, "token_usage_record", usage(2))
+    rows +=
+        line(-12, "event_msg", input) + line(-2.004, "response_item", reasoning)
+        + line(-2, "token_usage_record", usage(3))
+    try Data(rows.utf8).write(to: session)
+
+    // Synthetic Antigravity protobuf messages. 309 s wait, 2 s output, then 1 s tool cleanup.
+    func varint(_ n: Int) -> [UInt8] {
+        n < 128 ? [UInt8(n)] : [UInt8(128 + (n & 127))] + varint(n >> 7)
+    }
+    func blob(_ key: Int, _ values: [UInt8]) -> [UInt8] {
+        varint(key * 8 + 2) + varint(values.count) + values
+    }
+    func time(_ key: Int, _ offset: Int) -> [UInt8] {
+        blob(key, [8] + varint(Int(now.timeIntervalSince1970) + offset))
+    }
+    let database = ag.appendingPathComponent("5e2d1c0b-9a8f-4e7d-8c6b-5a4f3e2d1c0b.db")
+    var connection: OpaquePointer?
+    let opened = sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+    defer { sqlite3_close(connection) }
+    precondition(opened == SQLITE_OK)
+    func run(_ sql: String) {
+        let rc = sqlite3_exec(connection, sql, nil, nil, nil)
+        precondition(rc == SQLITE_OK)
+    }
+    run("CREATE TABLE steps(idx INTEGER,step_type INTEGER,status INTEGER,metadata BLOB)")
+    for (i, visible) in [-3, 1, -330].enumerated() {
+        var meta = time(1, -312) + time(6, visible) + time(7, -1) + time(8, 0)
+        meta += blob(9, [24] + varint(416) + [72] + varint(139) + [80] + varint(277))
+        let hex = meta.map { String(format: "%02x", $0) }.joined()
+        run("INSERT INTO steps VALUES(\(i),15,3,X'\(hex)')")
+    }
+    var config = MonitorConfiguration(
+        enabledSources: [.codex, .antigravity], codexRoot: codex, antigravityRoot: ag)
+    config.collectsToolMetrics = false
+    let report = TranscriptScan.today(configuration: config, now: now)
+    let c = report.responses.filter { $0.source == .codex }
+    let a = report.responses.filter { $0.source == .antigravity }
+    precondition(c.count == 3 && a.count == 3 && report.malformedLines == 0)
+    let samples = c.compactMap(\.liveOutputSample)
+    precondition(samples.count == 3 && samples.allSatisfy { $0.tokens == 100 && $0.estimated })
+    precondition(samples[0].segmented && samples[0].rate == 100.0 / 3)
+    precondition(samples.dropFirst().allSatisfy { !$0.segmented && $0.rate == 10 })
+    let agSamples = a.compactMap(\.liveOutputSample)
+    precondition(agSamples.count == 3 && agSamples.filter(\.segmented).count == 1)
+    precondition(agSamples.contains { !$0.estimated && $0.tokens == 277 && $0.rate == 138.5 })
+    precondition(agSamples.filter(\.estimated).allSatisfy { $0.durationMs == 311000 })
+    let week = WeekSummary.scan(now: now, configuration: config)
+    precondition(report.today.output == 3 * (416 + 120) && report.today.reasoning == 3 * (139 + 20))
+    precondition(week.days.last?.output == report.today.output && week.days.last?.requests == 6)
+    print(
+        "PASS output intervals, reasoning exclusion, tool cleanup, invalid boundaries, receipts and daily/weekly accounting"
+    )
 }

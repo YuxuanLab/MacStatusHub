@@ -450,7 +450,7 @@ struct SpeedEngine: Sendable {
         let cutoff = nowMs - Self.retentionMs
         var timed: [TimedResponse] = []
         for record in responses.values where record.endMs >= cutoff {
-            if let response = TimedResponse(record) { timed.append(response) }
+            if let response = TimedResponse(record, forLiveDisplay: true) { timed.append(response) }
         }
         timed.sort { lhs, rhs in
             lhs.endMs != rhs.endMs ? lhs.endMs > rhs.endMs : lhs.record.key < rhs.record.key
@@ -524,7 +524,7 @@ struct SpeedEngine: Sendable {
                 agent: agent,
                 phase: phase,
                 live: window.byAgent[agent.id] ?? .zero,
-                recentSpeed: references.recent(for: agent.id)?.output,
+                recentSpeed: isFresh ? references.recent(for: agent)?.output : nil,
                 intelligence: intelligence,
                 perf: perf,
                 signals: WorkSignals(agent.actions, nowMs: nowMs),

@@ -36,8 +36,13 @@ struct SpeedReferences: Sendable {
         var costMicroUsd: Int64 = 0
         var costDurationMs: Int64 = 0
         var hasCost = false
+        var segmented = false
 
         mutating func add(_ response: TimedResponse) {
+            // Don't let a long end-to-end fallback swamp a segmented sample.
+            if response.liveSample?.segmented == true {
+                if !segmented { self = Sums(); segmented = true }
+            } else if segmented { return }
             count += 1
             output += response.output
             total += response.total
@@ -82,15 +87,46 @@ struct SpeedReferences: Sendable {
         }
     }
 
-    func recent(for agentId: String) -> Rate? {
-        recentByAgent[agentId]?.speed
+    func recent(for agent: EngineAgent) -> Rate? {
+        guard agent.source == .codex || agent.source == .antigravity else {
+            return recentByAgent[agent.id]?.speed
+        }
+        // Only active rows need a fallback. Reject another model on the
+        // same thread, and prefer this thread to any other matching thread.
+        guard agent.phase != .idle else { return recentByAgent[agent.id]?.speed }
+        let cutoff = nowMs - SpeedEngine.recentWindowMs
+        var same = Sums()
+        var matching = Sums()
+        for response in timed {
+            let row = response.record
+            if response.endMs < cutoff {
+                if same.count > 0 || matching.count > 0 || response.endMs < nowMs - SpeedEngine.fallbackWindowMs { break }
+                // A long-running step may outlast the usual ten-minute window.
+                // Use only the last compatible sample from the very same thread.
+                guard row.agentId == agent.id, row.source == agent.source else { continue }
+                if let model = agent.model, let recorded = row.model, model != recorded { continue }
+                same.add(response)
+                break
+            }
+            guard row.source == agent.source else { continue }
+            if row.agentId == agent.id {
+                if let model = agent.model, let recorded = row.model, model != recorded { continue }
+                same.add(response)
+                if same.count == SpeedEngine.recentCount { break }
+            } else if agent.model != nil, row.model == agent.model, matching.count < SpeedEngine.recentCount {
+                matching.add(response)
+            }
+        }
+        if same.count > 0 { return same.estimate.speed }
+        return matching.count > 0 ? matching.estimate.speed : nil
     }
 
     /// The agent's recent speed, else the same-model fallback, else the same-source fallback; the cost rate and
     /// reasoning share come from the same reference set.
     func estimate(for agent: EngineAgent) -> SpeedEstimate? {
         if let own = recentByAgent[agent.id] { return own }
-        if let model = agent.model, let byModel = fallback(where: { $0.model == model }) { return byModel }
+        if let model = agent.model, let byModel = fallback(where: { $0.source == agent.source && $0.model == model }) { return byModel }
+        if agent.source == .codex || agent.source == .antigravity { return nil }
         return fallback(where: { $0.source == agent.source })
     }
 
@@ -189,7 +225,11 @@ struct LiveWindow: Sendable {
             guard overlap > 0 else { continue }
             let share = Double(overlap) / Double(response.durationMs)
             let tokens = Rate(output: response.output * share, total: response.total * share)
-            measured.add(tokens)
+            let approximate = response.liveSample?.estimated == true
+            if approximate {
+                estimated.add(tokens)
+                estimatedSourceTokens[response.record.source, default: .zero].add(tokens)
+            } else { measured.add(tokens) }
             sourceTokens[response.record.source, default: .zero].add(tokens)
             agentTokens[response.record.agentId, default: .zero].add(tokens)
             addIntelligence(
@@ -203,7 +243,7 @@ struct LiveWindow: Sendable {
             }
             if tracksCells {
                 let cell = HostSource(host: response.record.host, source: response.record.source)
-                cells.add(tokens, estimated: false, cell: cell)
+                cells.add(tokens, estimated: approximate, cell: cell)
                 cells.addIntelligence(output: tokens.output, reasoning: response.reasoning * share, cell: cell)
                 if let microUsd = response.record.costMicroUsd {
                     cells.addCost(LiveCost(microUsdPerSecond: Double(microUsd) * share, knownOutput: tokens.output), cell: cell)

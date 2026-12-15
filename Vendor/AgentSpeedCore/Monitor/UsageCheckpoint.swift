@@ -124,6 +124,7 @@ struct CodexPosition: Codable, Sendable {
     var quota: Int64?
     var pendingStart: Int64?
     var firstOutput: Int64?
+    var reasoningEnd: Int64?
     var streaming = false
     var modern = false
     var legacy: CodexRawUsage?
@@ -131,6 +132,14 @@ struct CodexPosition: Codable, Sendable {
     var since: Int64?
     var inFlight: Int64?
     var lastLine: Int64?
+}
+
+/// One real, finalized sample for a warm Codex resume. Never feed this
+/// reference back into the engine, timeline or usage ledger.
+private struct ResumeRate: Codable {
+    let ended: Int64
+    let rate: Double
+    let modelDigest: String?
 }
 
 private struct FileSnapshot: Codable {
@@ -147,6 +156,8 @@ private struct FileSnapshot: Codable {
     let days: [UsageDay]
     let keys: Data
     let position: CodexPosition?
+    let resumeRate: ResumeRate?
+    let activeDatabase: Bool?
 }
 
 /// One checkpoint per discovered file. Replaced files get a new identity.
@@ -158,6 +169,14 @@ final class UsageCheckpoint {
     private let seekable: Bool
     private(set) var days: [UsageDay] = []
     private var pending: [String: ResponseRecord] = [:]
+    private var resumeRate: ResumeRate?
+    private var sampleModel: String?
+
+    func displayReference(now: Int64, model: String?) -> Double? {
+        guard let sample = resumeRate, sample.ended <= now, sample.ended >= now - SpeedEngine.fallbackWindowMs,
+              sample.rate.isFinite, sample.rate > 0, sampleModel == nil || model == nil || sampleModel == model else { return nil }
+        return sample.rate
+    }
     private var failed = false
     private var lastSave: Int64 = 0
     private var dirty = false
@@ -254,6 +273,10 @@ final class UsageCheckpoint {
             (saved.size == stat.size && saved.modified == stat.modifiedNs && saved.changed == stat.changedNs)
                 || (seekable && saved.size < stat.size && saved.modified <= stat.modifiedNs)
         else { return nil }
+        // A whole-file checkpoint only has counters. For a recently open
+        // Antigravity step we need its phase and timing references as well.
+        if live, file.family == .antigravity, saved.activeDatabase != false,
+           stat.modifiedMs >= now - SpeedEngine.staleMs { return nil }
         if seekable && saved.size != stat.size {
             guard sample(path: file.path, length: saved.completed, identity: stat.identity) == saved.sample
             else { return nil }
@@ -270,6 +293,16 @@ final class UsageCheckpoint {
         }
         guard claims.restore(saved.keys, for: file.fileID) else { return nil }
         file.parser = parser
+        if seekable, file.family == .codex, let sample = saved.resumeRate,
+           sample.ended >= now - SpeedEngine.fallbackWindowMs, sample.ended <= now {
+            // An unchanged weekly read skips parser reconstruction.
+            if !live && saved.completed == stat.size {
+                resumeRate = sample
+            } else if sample.modelDigest == nil || parser.state.model == nil || sample.modelDigest == parser.state.model.map(UsageDisk.digest) {
+                resumeRate = sample
+                sampleModel = parser.state.model
+            }
+        }
         let cutoff = Self.cutoff(now: now)
         days = saved.days.filter { $0.start >= cutoff }
         lastSave = saved.when
@@ -289,6 +322,12 @@ final class UsageCheckpoint {
             return
         }
         if seekable {
+            if row.source == .codex, row.endMs >= now - SpeedEngine.fallbackWindowMs,
+               row.endMs >= (resumeRate?.ended ?? .min), let sample = row.liveOutputSample {
+                sampleModel = row.model
+                resumeRate = ResumeRate(ended: row.endMs, rate: sample.rate,
+                                        modelDigest: row.model.map(UsageDisk.digest))
+            }
             accumulate(row)
         } else {
             pending[row.key] = row
@@ -360,7 +399,9 @@ final class UsageCheckpoint {
             version: FileSnapshot.format, file: fileKey, zone: zone, size: stat.size,
             modified: stat.modifiedNs, changed: stat.changedNs,
             completed: offset, sample: digest, when: now, days: days, keys: keys,
-            position: seekable ? file.parser.codexPosition : nil)
+            position: seekable ? file.parser.codexPosition : nil,
+            resumeRate: resumeRate,
+            activeDatabase: file.family == .antigravity ? file.state.phase != .idle : nil)
         if UsageDisk.save(saved, to: url) {
             lastSave = now
             previousSample = (offset, digest)

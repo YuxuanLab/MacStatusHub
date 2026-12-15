@@ -2,7 +2,7 @@
 
 在 Mac 菜单栏看网速、CPU、温度和内存。写代码时，还可以看几个 AI 工具合计每秒输出多少 token，点开查看各自的速度与额度。
 
-**[下载 Mac 安装包 · v0.1.15（DMG）](https://github.com/YuxuanLab/MacStatusHub/releases/download/v0.1.15/MacStatusHub-0.1.15-arm64.dmg)**　·　[更新说明与 SHA-256 校验值](https://github.com/YuxuanLab/MacStatusHub/releases/tag/v0.1.15)
+**[下载 Mac 安装包 · v0.1.18（DMG）](https://github.com/YuxuanLab/MacStatusHub/releases/download/v0.1.18/MacStatusHub-0.1.18-arm64.dmg)**　·　[更新说明与 SHA-256 校验值](https://github.com/YuxuanLab/MacStatusHub/releases/tag/v0.1.18)
 
 适用于 Apple 芯片（M 系列）和 macOS 14 或更新版本。无需编译，暂不支持 Intel Mac。此版本使用本地临时签名，尚未进行 Apple 公证，首次打开时 macOS 可能会拦截。
 
@@ -16,7 +16,7 @@ Native macOS menu bar monitor for Apple silicon. Built with Swift and AppKit. Lo
   <img src="docs/overview-dark.png" width="360" alt="深色模式下的同一总览">
 </p>
 
-上图是 v0.1.15 的原生界面，使用模拟数据演示开启 AI 监控后的效果。
+上图使用模拟数据演示开启 AI 监控后的原生界面。
 
 ## 安装与首次打开
 
@@ -37,6 +37,10 @@ Native macOS menu bar monitor for Apple silicon. Built with Swift and AppKit. Lo
 3. **切换额度**　默认总览保留 Codex 和 Antigravity 两张卡片，另显示最多两个活跃来源。「全部来源」→「账号额度」列出已选来源。点图钉固定一项，右键菜单栏还可选择周期、币种或隐藏额度。「显示偏好」可以切换百分比的「已用」与「剩余」。
 4. **控制联网**　Codex 和 Antigravity 可通过本机客户端手动刷新。Antigravity 另有默认关闭的自动查询开关。Gemini CLI 和 DeepSeek API 每次联网查询都需要单独确认。请先核实本机客户端的来源。
 5. **收起或退出**　再次点击菜单栏、按 Esc 或点面板外均可收起。右键菜单栏可打开偏好或退出。菜单栏拥挤时可选紧凑模式，或重新打开应用呼出面板。
+
+菜单栏汇总最近 3 秒的输出。Codex 和 Antigravity 的测速扣除单独上报的推理 token，今日和七天用量保留原始计数。Antigravity 优先使用首次可见到生成结束的时间。Codex 用推理记录完成到用量回执之间的时长估算，无法精确测得首个正文 token 的时刻。分段时间缺失时会退回整次请求的平均速度。带「≈」的读数包含估算。
+
+Codex 和 Antigravity 等待输出或执行工具时，若没有实时速度，显示近 10 分钟内同一会话或同一来源同模型的参考速度。近期没有样本时，只回看同一会话近半小时内最后一笔可用记录。菜单栏优先显示实时合计，全部没有实时读数时才显示「参考」。参考值不计入趋势曲线和用量。没有可用样本时显示等待。普通 ChatGPT 对话如果没有在本机写入可读的 Codex 用量记录，就无法计速。
 
 ## 只看常用的来源
 
