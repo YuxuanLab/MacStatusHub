@@ -2,7 +2,7 @@ import AgentSpeedCore
 import Foundation
 
 enum Pref: String, CaseIterable {
-    case network, processor, ram, aiBar, watch, autoAgy, floating, compact, memoryAlert, autoCheck
+    case network, processor, ram, aiBar, watch, autoCodex, autoAgy, floating, compact, memoryAlert, autoCheck
     var title: String {
         switch self {
         case .memoryAlert: return "内存压力持续偏高时显示警示图标"
@@ -12,6 +12,7 @@ enum Pref: String, CaseIterable {
         case .ram: return "已用内存百分比"
         case .aiBar: return "AI 总输出速度"
         case .watch: return "读取本机 AI 会话用量"
+        case .autoCodex: return "自动核对 Codex 额度（联网）"
         case .autoAgy: return "自动查询 Antigravity 额度（联网）"
         case .floating: return "桌面迷你悬浮窗"
         case .compact: return "紧凑模式 · 仅显示状态图标"
@@ -19,7 +20,7 @@ enum Pref: String, CaseIterable {
     }
     var defaultValue: Bool {
         switch self {
-        case .watch, .autoAgy: return BuildProfile.personal
+        case .watch, .autoCodex, .autoAgy: return BuildProfile.personal
         case .autoCheck, .floating, .compact: return false
         case .memoryAlert: return true
         case .network, .processor, .ram, .aiBar: return true
@@ -27,7 +28,7 @@ enum Pref: String, CaseIterable {
     }
     var value: Bool {
         #if CHECKS
-            return self == .watch || (self != .autoAgy && defaultValue)
+            return self == .watch || (self != .autoAgy && self != .autoCodex && defaultValue)
         #else
             return UserDefaults.standard.object(forKey: rawValue) as? Bool ?? defaultValue
         #endif

@@ -43,6 +43,38 @@ struct Balance: Equatable {
         return values.first(where: { $0.isWeek }) ?? values.first(where: { $0.isSession })
             ?? values.first(where: { $0.minutes != nil }) ?? values.first
     }
+    // A log line can be written after a live read while still carrying
+    // pre-read usage. Keep the server result briefly for that same window.
+    func acceptsLocal(_ next: Balance, at now: Date) -> Bool {
+        if stamp > now.addingTimeInterval(60) { return true }
+        guard next.stamp > stamp else { return false }
+        // The monitor republishes its latest line every second. Use its original
+        // time so that the same rejected line cannot reappear after two minutes.
+        guard direct, next.stamp.timeIntervalSince(stamp) < 120 else { return true }
+        var advanced = false
+        for old in limits where current(old, at: now) {
+            guard let incoming = next.limits.first(where: { $0.minutes == old.minutes && next.current($0, at: now) })
+            else { return false }
+            if let a = old.reset, let b = incoming.reset, abs(a.timeIntervalSince(b)) > 60 {
+                advanced = true
+                continue
+            }
+            if incoming.used < old.used { return false }
+            if incoming.used > old.used { advanced = true }
+        }
+        // Retain the live timestamp across repeated, identical log entries.
+        return advanced || next.limits.count > limits.count || best(at: now) == nil
+    }
+    static func codexDue(_ reading: Balance?, lastAttempt: Date, visible: Bool, pinned: Bool, now: Date) -> Bool {
+        guard visible || pinned else { return false }
+        let since = now.timeIntervalSince(lastAttempt)
+        guard since < 0 || since >= 120 else { return false }
+        guard let reading, reading.best(at: now) != nil else { return true }
+        if reading.limits.contains(where: { !$0.valid(now) }) { return true }
+        // If the client has just confirmed a quiet account, back off while the panel is closed.
+        let interval: TimeInterval = visible ? 120 : (reading.direct ? 900 : 300)
+        return now.timeIntervalSince(reading.stamp) >= interval
+    }
     static func from(_ s: QuotaSnapshot) -> Balance? {
         let list = s.windows.compactMap { w -> Limit? in
             guard let minutes = w.minutes, (1...525600).contains(minutes), w.usedPercent.isFinite,
@@ -119,7 +151,7 @@ enum QuotaQuery {
         "/Applications/Codex.app/Contents/Resources/codex",
         "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
     ]
-    // One explicit action -> one isolated stdio client. No prompts, login, or recurring requests.
+    // Each read uses one short-lived stdio client without sending a prompt.
     static func run() throws -> Balance {
         guard let file = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw QuotaReadError.notInstalled

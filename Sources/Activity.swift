@@ -311,6 +311,7 @@ struct SourceLine: Equatable {
     private var loginStamp: QuotaFileRevision?
     private var lastCheck = Date.distantPast
     private var lockout = Date.distantPast
+    private var codexAttempt = Date.distantPast
     private var authFile: URL { QuotaSignIn.codexFile }
     #if CHECKS
         var previewEnabled = false
@@ -407,12 +408,13 @@ struct SourceLine: Equatable {
                 balance = nil
                 refreshError = nil
                 loginStamp = stamp
+                codexAttempt = .distantPast
             }
             lastCheck = now
         }
         if selection.allows(.codex), let q = snap.codexQuota, let new = Balance.from(q), let loginStamp,
             new.stamp >= loginStamp.modified, new.stamp <= now.addingTimeInterval(60),
-            new.stamp > (balance?.stamp ?? Date.distantPast)
+            new.best(at: now) != nil, balance?.acceptsLocal(new, at: now) ?? true
         {
             balance = new
             refreshError = nil
@@ -522,9 +524,19 @@ struct SourceLine: Equatable {
         }
         onUpdate?()
     }
+    func updateCodexIfDue(visible: Bool) {
+        guard started, Pref.autoCodex.value, loginStamp != nil,
+            canRefresh(.codex, at: Date()),
+            Balance.codexDue(balance, lastAttempt: codexAttempt, visible: visible,
+                             pinned: quotaChoice.source == .codex, now: Date())
+        else { return }
+        refresh()
+    }
     func refresh() {
-        guard canRefresh(.codex, at: Date()) else { return }
-        lockout = Date().addingTimeInterval(4)
+        let now = Date()
+        guard canRefresh(.codex, at: now) else { return }
+        codexAttempt = now
+        lockout = now.addingTimeInterval(4)
         refreshError = nil
         refreshing = true
         onUpdate?()
@@ -544,7 +556,12 @@ struct SourceLine: Equatable {
                     switch value {
                     case .success(let reading):
                         self.loginStamp = current
-                        if reading.stamp > (self.balance?.stamp ?? .distantPast) { self.balance = reading }
+                        if reading.best(at: Date()) == nil {
+                            self.refreshError = "未取得有效额度"
+                        } else if reading.stamp >= (self.balance?.stamp ?? .distantPast) {
+                            self.balance = reading
+                            self.refreshError = nil
+                        }
                     case .failure(QuotaReadError.notInstalled): self.refreshError = "找不到 Codex"
                     case .failure(QuotaReadError.timeout): self.refreshError = "查询超时"
                     case .failure: self.refreshError = "刷新失败，检查登录和网络"

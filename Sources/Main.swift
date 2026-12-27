@@ -52,6 +52,7 @@ import AppKit
     private var lastTop: CGFloat?
     private weak var panelScreen: NSScreen?
     private var lastTip = ""
+    private var lastAIText = ""
     private var lastMenuUpdate = 0.0
     private var printingAI = false
     private var pressureWarning = false
@@ -79,19 +80,16 @@ import AppKit
         dashboard.change = { [weak self] key, value in self?.preference(key, value) }
         dashboard.changeSources = { [weak self] selection in self?.setSources(selection) }
         dashboard.quotaSelection = { [weak self] pick, used in self?.changeQuota(pick, used: used) }
-        // Publish the newest AI result to an open view. A closed menu consumes the
-        // same result on the next hardware tick rather than scheduling a second redraw.
+        // AI data arrives independently of hardware samples, including short bursts
+        // and transitions back to reference/idle. Never poll providers from this callback.
         activity.onUpdate = { [weak self] in
             guard let self else { return }
             let generating = self.activity.totalRate > 0
             if self.printingAI != generating {
                 self.printingAI = generating
                 self.sampler.setLiveAI(generating)
-                if generating && ProcessInfo.processInfo.systemUptime - self.lastMenuUpdate > 0.55 {
-                    self.apply(immediate: true)
-                    return
-                }
             }
+            self.renderMenu(aiOnly: true)
             if self.panel.isVisible { self.dashboard.refresh() }
             if let details = self.details, details.showing { details.page.refresh() }
             if self.mini != nil { self.mini?.update(self.dashboard.sys, self.activity) }
@@ -190,7 +188,10 @@ import AppKit
         dismiss()
         details?.page.sys = dashboard.sys
         details?.open(page)
-        if page == .accounts { activity.refreshVisibleCaches(accountsOpen: true) }
+        if page == .accounts {
+            activity.refreshVisibleCaches(accountsOpen: true)
+            activity.updateCodexIfDue(visible: true)
+        }
     }
 
     private func updateSampling() {
@@ -284,29 +285,10 @@ import AppKit
         activity.updateGeminiIfDue(visible: panel.isVisible || details?.showing == true)
         activity.refreshVisibleCaches(
             accountsOpen: details?.showing == true && details?.page.route == .accounts)
-        if let button = bar?.button, immediate || tick - lastMenuUpdate > 1.70 {
+        activity.updateCodexIfDue(visible: panel.isVisible || (details?.showing == true && details?.page.route == .accounts))
+        if immediate || tick - lastMenuUpdate > 1.70 {
             lastMenuUpdate = tick
-            let next = mustCompact ? [] : MenuGraphic.columns(sys, activity)
-            let warn = sys.pressureAlert.active && Pref.memoryAlert.value
-            if columns != next || warn != pressureWarning {
-                columns = next
-                pressureWarning = warn
-                button.toolTip = warn ? "内存压力持续偏高 · 点开总览，再点顶部查看占用分析" : "状态中心 · 点击查看总览，右键打开菜单"
-                let graphic = MenuGraphic.image(next)
-                button.image = warn ? graphic.map(WarningBadge.add) : graphic
-                if let width = button.image?.size.width {
-                    let target = ceil(width) + 10
-                    if bar?.length != target { bar?.length = target }
-                }
-            }
-            let cpu = sys.busy.map { "\($0)%" } ?? "—"
-            let q = activity.menuQuotaText
-            let tip =
-                "状态中心　CPU \(cpu) · \(sys.temperature)\n内存已用 \(sys.ramPercent)，\(sys.ramAmount) · 压力\(sys.pressure)　↑ \(Format.rate(sys.up)) ↓ \(Format.rate(sys.down))\nAI \(activity.compact) · \(q)"
-            if tip != lastTip {
-                button.setAccessibilityValue(tip)
-                lastTip = tip
-            }
+            renderMenu(aiOnly: false)
         }
         if let details, details.showing {
             details.page.sys = sys
@@ -314,6 +296,33 @@ import AppKit
         }
         mini?.update(sys, activity)
         if panel.isVisible { dashboard.refresh() }
+    }
+    private func renderMenu(aiOnly: Bool) {
+        guard !suspended, let button = bar?.button else { return }
+        let aiText = "AI \(activity.compact) · \(activity.menuQuotaText)"
+        if aiOnly && lastAIText == aiText { return }
+        lastAIText = aiText
+        let sys = dashboard.sys
+        let next = mustCompact ? [] : MenuGraphic.columns(sys, activity)
+        let warn = sys.pressureAlert.active && Pref.memoryAlert.value
+        if columns != next || warn != pressureWarning {
+            columns = next
+            pressureWarning = warn
+            button.toolTip = warn ? "内存压力持续偏高 · 点开总览，再点顶部查看占用分析" : "状态中心 · 点击查看总览，右键打开菜单"
+            let graphic = MenuGraphic.image(next)
+            button.image = warn ? graphic.map(WarningBadge.add) : graphic
+            if let width = button.image?.size.width {
+                let target = ceil(width) + 10
+                if bar?.length != target { bar?.length = target }
+            }
+        }
+        let cpu = sys.busy.map { "\($0)%" } ?? "—"
+        let tip =
+            "状态中心　CPU \(cpu) · \(sys.temperature)\n内存已用 \(sys.ramPercent)，\(sys.ramAmount) · 压力\(sys.pressure)　↑ \(Format.rate(sys.up)) ↓ \(Format.rate(sys.down))\n\(aiText)"
+        if tip != lastTip {
+            button.setAccessibilityValue(tip)
+            lastTip = tip
+        }
     }
     @objc private func itemClicked(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp
@@ -385,6 +394,7 @@ import AppKit
         position()
         panel.makeKeyAndOrderFront(nil)
         activity.updateGeminiIfDue(visible: true)
+        activity.updateCodexIfDue(visible: true)
         updateSampling()
         panelClicks.watch(panel, button: bar?.button) { [weak self] in self?.dismiss() }
     }

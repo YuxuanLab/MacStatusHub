@@ -425,6 +425,10 @@ import AppKit
                         let ag = children.compactMap { $0 as? SegmentSwitch }.first {
                             $0.identifier?.rawValue == "pref.autoAgy"
                         }!
+                        let codex = children.compactMap { $0 as? SegmentSwitch }.first {
+                            $0.identifier?.rawValue == "pref.autoCodex"
+                        }!
+                        precondition(!Pref.autoCodex.defaultValue && codex.isEnabled == selected.allows(.codex))
                         precondition(ag.isEnabled == selected.allows(.antigravity))
                         for (i, pick) in BarQuota.allCases.enumerated() {
                             precondition(options.item(at: i)?.isEnabled == selected.allowsQuota(pick))

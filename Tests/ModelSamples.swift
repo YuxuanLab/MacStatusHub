@@ -164,6 +164,35 @@ func verifyAdditionalQuotas(in root: URL) async throws {
     let weekly = Limit(minutes: 10080, used: 6, reset: now.addingTimeInterval(300))
     let short = Limit(minutes: 300, used: 75, reset: now.addingTimeInterval(30))
     let both = Balance(stamp: now, limits: [weekly, short], direct: false)
+    let reset = now.addingTimeInterval(7 * 86400)
+    func reading(_ used: Double, _ delay: Double, direct: Bool = false, shift: Double = 0) -> Balance {
+        Balance(stamp: now.addingTimeInterval(delay),
+                limits: [Limit(minutes: 10080, used: used, reset: reset.addingTimeInterval(shift))],
+                direct: direct)
+    }
+    let server = reading(9, 0, direct: true)
+    let late = reading(7, 15, shift: 3)
+    let check = now.addingTimeInterval(20)
+    precondition(!server.acceptsLocal(late, at: check))
+    precondition(!server.acceptsLocal(late, at: now.addingTimeInterval(240)))
+    precondition(!server.acceptsLocal(reading(9, 18, shift: 1), at: check))
+    precondition(!server.acceptsLocal(reading(10, -1), at: check))
+    precondition(server.acceptsLocal(reading(10, 19), at: check))
+    precondition(server.acceptsLocal(reading(0, 19, shift: 86400), at: check))
+    precondition(server.acceptsLocal(reading(8, 121), at: now.addingTimeInterval(122)))
+    func due(_ value: Balance?, _ seconds: Double, open: Bool = false, pinned: Bool = true,
+             last: Date = .distantPast) -> Bool {
+        Balance.codexDue(value, lastAttempt: last, visible: open, pinned: pinned,
+                         now: now.addingTimeInterval(seconds))
+    }
+    precondition(!due(nil, 900, pinned: false) && due(nil, 0))
+    precondition(!due(nil, 119, last: now) && due(nil, 120, last: now))
+    precondition(!due(server, 899) && due(server, 900))
+    precondition(!due(server, 119, open: true) && due(server, 120, open: true, pinned: false))
+    precondition(!due(reading(9, 0), 299) && due(reading(9, 0), 300))
+    precondition(due(both, 31) && !due(both, 31, last: now))
+    precondition(due(server, -90, last: now))
+    print("PASS Codex local delay, direct refresh, late quota, independent resets, cooldown and clock rollback")
     precondition(BarQuota.codexSession.chosen(codex: both, gemini: nil, now: now) == short)
     precondition(
         BarQuota.codexSession.chosen(codex: both, gemini: nil, now: now.addingTimeInterval(31)) == nil)

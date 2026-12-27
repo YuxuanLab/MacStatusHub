@@ -189,7 +189,7 @@ enum Page: String, CaseIterable {
         let hint = view.text(232, 10, 160, 40, "", 14, .medium, Palette.muted, .right)
         if route == .prefs {
             let version =
-                Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.18"
+                Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.19"
             bind { d in hint.show(d.releases.newer ? "公开版有更新" : BuildProfile.name + " " + version) }
             view.button(402, 11, 38, 38, "", "checkmark.circle.fill", Palette.accent, help: "完成") {
                 [weak self] in self?.back()
@@ -554,7 +554,8 @@ enum Page: String, CaseIterable {
     private func settings() {
         view.addSubview(AppearanceCard(y: Page.header))
         func group(_ y: CGFloat, _ title: String, _ prefs: [Pref]) {
-            let box = card(y, 32 + CGFloat(prefs.count) * 34)
+            let row: CGFloat = prefs.contains(.watch) ? 28 : 34
+            let box = card(y, 32 + CGFloat(prefs.count) * row)
             box.text(pad, 2, 168, 28, title, 14, .semibold, Palette.muted)
             if prefs.contains(.watch) {
                 let count = activity.selection.groups.count
@@ -567,16 +568,17 @@ enum Page: String, CaseIterable {
                 sources.identifier = NSUserInterfaceItemIdentifier("pref.sources")
             }
             for (i, p) in prefs.enumerated() {
-                let top = 29 + CGFloat(i) * 34
+                let top = 29 + CGFloat(i) * row
                 if i > 0 { box.rule(top) }
-                box.text(pad, top, 324, 34, p.title)
-                let toggle = box.toggle(371, top + 5, p.title, p.value) { [weak self] v in self?.change?(p, v)
+                box.text(pad, top, 324, row, p.title)
+                let toggle = box.toggle(371, top + (row - 24) / 2, p.title, p.value) { [weak self] v in self?.change?(p, v)
                 }
                 toggle.identifier = NSUserInterfaceItemIdentifier("pref." + p.rawValue)
-                if p == .autoAgy || p == .aiBar {
+                if p == .autoAgy || p == .autoCodex || p == .aiBar {
                     bind { d in
                         toggle.isEnabled =
-                            d.activity.enabled && (p != .autoAgy || d.activity.selection.allows(.antigravity))
+                            d.activity.enabled && (p != .autoCodex || d.activity.selection.allows(.codex))
+                            && (p != .autoAgy || d.activity.selection.allows(.antigravity))
                     }
                 }
                 if p == .floating {
@@ -621,7 +623,7 @@ enum Page: String, CaseIterable {
                 a.selection.allowsQuota(a.quotaChoice) && a.quotaChoice != .off
                 && a.quotaChoice.currency == nil
         }
-        group(518, "独立功能", [.watch, .autoAgy, .floating, .memoryAlert, .autoCheck])
+        group(518, "独立功能", [.watch, .autoCodex, .autoAgy, .floating, .memoryAlert, .autoCheck])
         let update = card(730, 42)
         let status = update.text(pad, 0, 250, 42, "", 13, .medium, Palette.muted)
         let button = update.button(278, 3, 136, 36, " 检查更新", "arrow.clockwise", Palette.accent) {
