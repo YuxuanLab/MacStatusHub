@@ -51,19 +51,30 @@ struct Balance: Equatable {
         // The monitor republishes its latest line every second. Use its original
         // time so that the same rejected line cannot reappear after two minutes.
         guard direct, next.stamp.timeIntervalSince(stamp) < 120 else { return true }
-        var advanced = false
-        for old in limits where current(old, at: now) {
-            guard let incoming = next.limits.first(where: { $0.minutes == old.minutes && next.current($0, at: now) })
-            else { return false }
-            if let a = old.reset, let b = incoming.reset, abs(a.timeIntervalSince(b)) > 60 {
-                advanced = true
-                continue
+        // An expired 5h slot can be replaced while the weekly reading stays flat.
+        let active = limits.filter { current($0, at: now) }
+        let candidates = next.limits.filter { next.current($0, at: now) }
+        var advanced = candidates.count > active.count
+        for old in active {
+            guard let incoming = candidates.first(where: { $0.minutes == old.minutes }) else { return false }
+            if let a = old.reset, let b = incoming.reset {
+                let shift = b.timeIntervalSince(a)
+                if shift < -60 { return false }
+                if shift > 60 {
+                    advanced = true
+                    continue
+                }
             }
             if incoming.used < old.used { return false }
-            if incoming.used > old.used { advanced = true }
+            if incoming.used > old.used {
+                // A full reset can leave resetsAt unchanged. A late pre-reset
+                // value would look like new usage until the log catches up.
+                if old.used == 0 { return false }
+                advanced = true
+            }
         }
         // Retain the live timestamp across repeated, identical log entries.
-        return advanced || next.limits.count > limits.count || best(at: now) == nil
+        return advanced
     }
     static func codexDue(_ reading: Balance?, lastAttempt: Date, visible: Bool, pinned: Bool, now: Date) -> Bool {
         guard visible || pinned else { return false }

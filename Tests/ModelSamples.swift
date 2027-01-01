@@ -161,6 +161,7 @@ func verifyAdditionalQuotas(in root: URL) async throws {
         BarQuota.deepSeekUSD.extraLabel(funds, at: now.addingTimeInterval(86401), used: false) == "DS USD —")
     precondition((try? BalanceTransport.request(for: String(repeating: "a", count: 513))) == nil)
     print("PASS DeepSeek balance parser, monetary units, invalid input and request without sending")
+    verifyCodexReset()
     let weekly = Limit(minutes: 10080, used: 6, reset: now.addingTimeInterval(300))
     let short = Limit(minutes: 300, used: 75, reset: now.addingTimeInterval(30))
     let both = Balance(stamp: now, limits: [weekly, short], direct: false)
@@ -225,6 +226,75 @@ func verifyAdditionalQuotas(in root: URL) async throws {
     try await verifyUsageCache(root.appendingPathComponent("incremental"))
     try verifyOutputIntervals(root.appendingPathComponent("output-intervals"))
     try await verifyDormantThreads(root.appendingPathComponent("resume"))
+}
+
+private func verifyCodexReset() {
+    // 2027-01-01 16:00 +08 was an ETA. Simulate an earlier read, not a timer-based reset.
+    let eta = Date(timeIntervalSince1970: 1_798_790_400)
+    let t = eta.addingTimeInterval(-30)
+    let five = t.addingTimeInterval(3600)
+    let week = t.addingTimeInterval(3 * 86400)
+    func rpc(_ hoursUsed: Int, _ weekUsed: Int, at stamp: Date) -> Balance {
+        func slot(_ minutes: Int, _ used: Int, _ end: Date) -> [String: Any] {
+            ["windowDurationMins": minutes, "usedPercent": used, "resetsAt": end.timeIntervalSince1970]
+        }
+        let bucket: [String: Any] = [
+            "primary": slot(300, hoursUsed, five),
+            "secondary": slot(10080, weekUsed, week),
+        ]
+        return Balance.fromRPC(["rateLimitsByLimitId": ["codex": bucket]], at: stamp)!
+    }
+    // Local windows deliberately arrive in the opposite order to the RPC.
+    func log(_ hoursUsed: Double, _ weekUsed: Double, _ delay: Double,
+             fiveShift: Double = 0, weekShift: Double = 0) -> Balance {
+        Balance(stamp: t.addingTimeInterval(delay), limits: [
+            Limit(minutes: 10080, used: weekUsed, reset: week.addingTimeInterval(weekShift)),
+            Limit(minutes: 300, used: hoursUsed, reset: five.addingTimeInterval(fiveShift)),
+        ], direct: false)
+    }
+
+    let before = rpc(80, 65, at: t.addingTimeInterval(-10))
+    let fresh = rpc(0, 0, at: t)
+    let check = t.addingTimeInterval(20)
+    precondition(fresh.direct && fresh.stamp > before.stamp && fresh.stamp < eta)
+    for weekly in [true, false] {
+        let window = fresh.window(weekly: weekly, at: check)!
+        precondition(window.reset == before.window(weekly: weekly, at: check)?.reset)
+        precondition(window.remaining == 100)
+    }
+    precondition(!Balance.codexDue(fresh, lastAttempt: .distantPast, visible: true, pinned: true, now: eta))
+    precondition(!before.acceptsLocal(log(0, 0, 1), at: check))
+    precondition(!fresh.acceptsLocal(log(80, 65, -1), at: check))
+    precondition(!fresh.acceptsLocal(log(80, 65, 0), at: check))
+    let stale = log(80, 65, 15)
+    precondition(!fresh.acceptsLocal(stale, at: check))
+    precondition(!fresh.acceptsLocal(stale, at: t.addingTimeInterval(240)))
+    precondition(!fresh.acceptsLocal(log(80, 0, 119), at: t.addingTimeInterval(119)))
+    precondition(fresh.acceptsLocal(log(1, 1, 120), at: t.addingTimeInterval(120)))
+
+    // A genuine rollover may reduce usage, but cannot excuse a stale sibling.
+    let live = rpc(80, 65, at: t)
+    precondition(live.acceptsLocal(log(81, 66, 10), at: check))
+    precondition(!live.acceptsLocal(log(81, 64, 10), at: check))
+    precondition(!live.acceptsLocal(log(0, 65, 10, fiveShift: 60), at: check))
+    precondition(live.acceptsLocal(log(0, 65, 10, fiveShift: 61), at: check))
+    precondition(live.acceptsLocal(log(0, 65, 10, fiveShift: 18000), at: check))
+    precondition(live.acceptsLocal(log(80, 0, 10, weekShift: 604800), at: check))
+    precondition(live.acceptsLocal(log(0, 0, 10, fiveShift: 18000, weekShift: 604800), at: check))
+    precondition(!live.acceptsLocal(log(0, 64, 10, fiveShift: 18000), at: check))
+    precondition(!live.acceptsLocal(log(79, 0, 10, weekShift: 604800), at: check))
+    precondition(!live.acceptsLocal(log(0, 0, 10, fiveShift: 18000, weekShift: -61), at: check))
+    precondition(!live.acceptsLocal(log(81, 66, 10, fiveShift: -61), at: check))
+    precondition(!fresh.acceptsLocal(log(0, 65, 10, fiveShift: 18000), at: check))
+    let partial = Balance(stamp: stale.stamp, limits: [Limit(minutes: 10080, used: 66, reset: week)], direct: false)
+    precondition(!live.acceptsLocal(partial, at: check))
+
+    // The old 5h window expires exactly here. The weekly value is unchanged.
+    let expiring = rpc(80, 65, at: five.addingTimeInterval(-10))
+    precondition(expiring.window(weekly: false, at: five) == nil)
+    precondition(!expiring.acceptsLocal(log(80, 65, 3600), at: five))
+    precondition(expiring.acceptsLocal(log(0, 65, 3600, fiveShift: 18000), at: five))
+    print("PASS Codex early RPC reset, delayed logs and independent 5h/weekly rollovers")
 }
 
 func checkCLITiming(_ config: MonitorConfiguration) {
